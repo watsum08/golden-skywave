@@ -28,7 +28,7 @@ export default async function Home() {
   return (
     <main className="p-6">
       <h1 className="text-2xl font-bold">TEST APP</h1>
-      <Card className="w-full max-w-sm relative bg-[#222]">
+      <Card className="w-full max-w-sm relative">
         <CardContent>
         </CardContent>
       </Card>

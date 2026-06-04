@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Button } from "@/components/ui/button";
+import { Button } from "../ui/button";
 import Image from "next/image";
 
 export function Header() {
@@ -7,13 +7,13 @@ export function Header() {
     <header className="sticky top-0 z-50 border-b bg-background/80 backdrop-blur">
       <div className="mx-auto flex h-16 items-center justify-between p-8">
         <Link href="/" className="text-xl font-semibold tracking-tight">
-            <Image
-              src="/img/goldenskywave-logo.png"
-              alt="Golden Sky Wave Logo"
-              width={48}
-              height={48}
-              loading="eager"
-            />
+          <Image
+            src="/img/goldenskywave-logo.png"
+            alt="Golden Sky Wave Logo"
+            width={48}
+            height={48}
+            loading="eager"
+          />
         </Link>
 
         <nav className="hidden items-center gap-6 text-sm font-medium md:flex">

@@ -1,0 +1,168 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserLevel {
+  VIEWER
+  RECEPTIONIST
+  ADMIN
+}
+
+enum IdType {
+  PASSPORT
+  DRIVER_LICENSE
+  NATIONAL_ID
+  UMID
+  PHILHEALTH
+  SENIOR_CITIZEN_CARD
+  OTHER
+}
+
+enum RoomStatus {
+  AVAILABLE
+  OCCUPIED
+  CLEANING
+  MAINTENANCE
+  OUT_OF_ORDER
+}
+
+enum RoomType {
+  STANDARD
+  DELUXE
+  DORM
+  OTHER
+}
+
+model User {
+  id String @id @default(cuid())
+
+  firstName String
+  lastName  String
+
+  email    String    @unique
+  password String
+  level    UserLevel @default(VIEWER)
+
+  checkInsCreated CheckIn[] @relation("CheckInCreatedBy")
+  checkInsUpdated CheckIn[] @relation("CheckInUpdatedBy")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Guest {
+  id String @id @default(cuid())
+
+  firstName  String
+  middleName String?
+  lastName   String
+
+  phoneNumber String?
+  email       String?
+
+  nationality String?
+  dateOfBirth DateTime?
+
+  addressLine String?
+  city        String?
+  province    String?
+  country     String?
+
+  primaryIdType      IdType?
+  primaryIdNumber    String?
+  primaryIdImagePath String?
+
+  isSeniorCitizen          Boolean   @default(false)
+  seniorCitizenIdNumber    String?
+  seniorCitizenIdImagePath String?
+  seniorCitizenVerifiedAt  DateTime?
+
+  checkInGuests CheckInGuest[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Room {
+  id String @id @default(cuid())
+
+  roomNumber String @unique
+  name       String?
+  type       RoomType @default(STANDARD)
+
+  floor Int?
+
+  capacityAdults   Int @default(2)
+  capacityChildren Int @default(0)
+
+  baseRatePerNight Decimal @db.Decimal(10, 2)
+
+  status RoomStatus @default(AVAILABLE)
+
+  checkIns CheckIn[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model CheckIn {
+  id String @id @default(cuid())
+
+  roomId String
+  room   Room @relation(fields: [roomId], references: [id])
+
+  roomRatePerNight Decimal @db.Decimal(10, 2)
+
+  checkInDate  DateTime @default(now())
+  checkOutDate DateTime?
+
+  adults   Int @default(1)
+  children Int @default(0)
+
+  totalGuests      Int @default(1)
+  seniorGuestCount Int @default(0)
+
+  seniorDiscountRate   Decimal @default(0.20) @db.Decimal(5, 4)
+  seniorDiscountAmount Decimal @default(0) @db.Decimal(10, 2)
+
+  subtotalAmount Decimal @default(0) @db.Decimal(10, 2)
+  finalAmount    Decimal @default(0) @db.Decimal(10, 2)
+
+  notes String?
+
+  guests CheckInGuest[]
+
+  createdById String
+  createdBy   User @relation("CheckInCreatedBy", fields: [createdById], references: [id])
+
+  updatedById String?
+  updatedBy   User? @relation("CheckInUpdatedBy", fields: [updatedById], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model CheckInGuest {
+  id String @id @default(cuid())
+
+  checkInId String
+  checkIn   CheckIn @relation(fields: [checkInId], references: [id], onDelete: Cascade)
+
+  guestId String
+  guest   Guest  @relation(fields: [guestId], references: [id])
+
+  isPrimaryGuest Boolean @default(false)
+
+  seniorDiscountEligible   Boolean   @default(false)
+  seniorCitizenIdNumber    String?
+  seniorCitizenIdImagePath String?
+  seniorCitizenVerifiedAt  DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@unique([checkInId, guestId])
+}
