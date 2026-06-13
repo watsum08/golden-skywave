@@ -7,5 +7,5 @@ type PageContainerProps = {
 };
 
 export function PageContainer({ children }: PageContainerProps) {
-  return <main className="mx-auto w-full max-w-[1600px]">{children}</main>;
+  return <main className="mx-auto w-full max-w-[1600px] px-8">{children}</main>;
 }

@@ -72,25 +72,35 @@ model Guest {
   province    String?
   country     String?
 
-  primaryIdType      IdType?
-  primaryIdNumber    String?
-  primaryIdImagePath String?
+  primaryIdType         IdType?
+  primaryIdNumber       String?
+  primaryIdFrontFileKey String?
+  primaryIdBackFileKey  String?
 
-  isSeniorCitizen          Boolean   @default(false)
-  seniorCitizenIdNumber    String?
-  seniorCitizenIdImagePath String?
-  seniorCitizenVerifiedAt  DateTime?
+  isSeniorCitizen             Boolean   @default(false)
+  seniorCitizenIdNumber       String?
+  seniorCitizenIdFrontFileKey String?
+  seniorCitizenIdBackFileKey  String?
+  seniorCitizenVerifiedAt     DateTime?
+
+  // The date after which the ID images should be removed from R2.
+  // This does not automatically delete anything yet.
+  idImagesRetainUntil DateTime?
+  idImagesDeletedAt   DateTime?
 
   checkInGuests CheckInGuest[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([lastName, firstName])
+  @@index([primaryIdType, primaryIdNumber])
 }
 
 model Room {
   id String @id @default(cuid())
 
-  roomNumber String @unique
+  roomNumber String   @unique
   name       String?
   type       RoomType @default(STANDARD)
 
@@ -113,11 +123,11 @@ model CheckIn {
   id String @id @default(cuid())
 
   roomId String
-  room   Room @relation(fields: [roomId], references: [id])
+  room   Room   @relation(fields: [roomId], references: [id])
 
   roomRatePerNight Decimal @db.Decimal(10, 2)
 
-  checkInDate  DateTime @default(now())
+  checkInDate  DateTime  @default(now())
   checkOutDate DateTime?
 
   adults   Int @default(1)
@@ -137,13 +147,15 @@ model CheckIn {
   guests CheckInGuest[]
 
   createdById String
-  createdBy   User @relation("CheckInCreatedBy", fields: [createdById], references: [id])
+  createdBy   User   @relation("CheckInCreatedBy", fields: [createdById], references: [id])
 
   updatedById String?
-  updatedBy   User? @relation("CheckInUpdatedBy", fields: [updatedById], references: [id])
+  updatedBy   User?   @relation("CheckInUpdatedBy", fields: [updatedById], references: [id])
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([roomId, checkInDate])
 }
 
 model CheckInGuest {
@@ -157,12 +169,40 @@ model CheckInGuest {
 
   isPrimaryGuest Boolean @default(false)
 
-  seniorDiscountEligible   Boolean   @default(false)
-  seniorCitizenIdNumber    String?
-  seniorCitizenIdImagePath String?
-  seniorCitizenVerifiedAt  DateTime?
+  // Snapshot of the primary ID presented for this stay.
+  primaryIdType         IdType?
+  primaryIdNumber       String?
+  primaryIdFrontFileKey String?
+  primaryIdBackFileKey  String?
+
+  // Snapshot of senior eligibility and ID presented for this stay.
+  seniorDiscountEligible      Boolean   @default(false)
+  seniorCitizenIdNumber       String?
+  seniorCitizenIdFrontFileKey String?
+  seniorCitizenIdBackFileKey  String?
+  seniorCitizenVerifiedAt     DateTime?
+
+  // Stay-specific retention information.
+  idImagesRetainUntil DateTime?
+  idImagesDeletedAt   DateTime?
 
   createdAt DateTime @default(now())
 
   @@unique([checkInId, guestId])
+  @@index([guestId])
+}
+
+model IdUploadSession {
+  id String @id @default(cuid())
+
+  token String @unique
+
+  idFrontFileKey String?
+  idBackFileKey  String?
+
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([expiresAt])
 }

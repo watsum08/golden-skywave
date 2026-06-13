@@ -4,7 +4,7 @@ import Image from "next/image";
 
 export function Header() {
   return (
-    <header className="sticky top-0 z-50 border-b bg-background/80 backdrop-blur">
+    <header className="sticky top-0 z-50 border-b bg-background/80 backdrop-blur mb-4">
       <div className="mx-auto flex h-16 items-center justify-between p-8">
         <Link href="/" className="text-xl font-semibold tracking-tight">
           <Image
@@ -47,7 +47,7 @@ export function Header() {
           <Button variant="outline" size="sm">
             Login
           </Button>
-          <Button size="sm">New Check-in</Button>
+          <Button size="sm" asChild><Link href="/check-ins/new">New Check-in</Link></Button>
         </div>
       </div>
     </header>
