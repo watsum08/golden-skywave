@@ -25,6 +25,7 @@ enum IdType {
 enum RoomStatus {
   AVAILABLE
   OCCUPIED
+  FULL
   CLEANING
   MAINTENANCE
   OUT_OF_ORDER
@@ -37,6 +38,25 @@ enum RoomType {
   OTHER
 }
 
+enum CheckInStatus {
+  PENDING_PAYMENT
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+}
+
+enum PaymentMethod {
+  CASH
+  CREDIT_CARD
+  GCASH
+}
+
+enum PaymentStatus {
+  PAID
+  VOIDED
+  REFUNDED
+}
+
 model User {
   id String @id @default(cuid())
 
@@ -47,8 +67,9 @@ model User {
   password String
   level    UserLevel @default(VIEWER)
 
-  checkInsCreated CheckIn[] @relation("CheckInCreatedBy")
-  checkInsUpdated CheckIn[] @relation("CheckInUpdatedBy")
+  checkInsCreated  CheckIn[] @relation("CheckInCreatedBy")
+  checkInsUpdated  CheckIn[] @relation("CheckInUpdatedBy")
+  paymentsReceived Payment[] @relation("PaymentReceivedBy")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -83,8 +104,6 @@ model Guest {
   seniorCitizenIdBackFileKey  String?
   seniorCitizenVerifiedAt     DateTime?
 
-  // The date after which the ID images should be removed from R2.
-  // This does not automatically delete anything yet.
   idImagesRetainUntil DateTime?
   idImagesDeletedAt   DateTime?
 
@@ -125,10 +144,13 @@ model CheckIn {
   roomId String
   room   Room   @relation(fields: [roomId], references: [id])
 
+  status CheckInStatus @default(PENDING_PAYMENT)
+
   roomRatePerNight Decimal @db.Decimal(10, 2)
 
-  checkInDate  DateTime  @default(now())
-  checkOutDate DateTime?
+  checkInDate      DateTime  @default(now())
+  checkOutDate     DateTime?
+  actualCheckOutAt DateTime?
 
   adults   Int @default(1)
   children Int @default(0)
@@ -144,7 +166,8 @@ model CheckIn {
 
   notes String?
 
-  guests CheckInGuest[]
+  guests   CheckInGuest[]
+  payments Payment[]
 
   createdById String
   createdBy   User   @relation("CheckInCreatedBy", fields: [createdById], references: [id])
@@ -156,6 +179,7 @@ model CheckIn {
   updatedAt DateTime @updatedAt
 
   @@index([roomId, checkInDate])
+  @@index([roomId, status])
 }
 
 model CheckInGuest {
@@ -169,20 +193,17 @@ model CheckInGuest {
 
   isPrimaryGuest Boolean @default(false)
 
-  // Snapshot of the primary ID presented for this stay.
   primaryIdType         IdType?
   primaryIdNumber       String?
   primaryIdFrontFileKey String?
   primaryIdBackFileKey  String?
 
-  // Snapshot of senior eligibility and ID presented for this stay.
   seniorDiscountEligible      Boolean   @default(false)
   seniorCitizenIdNumber       String?
   seniorCitizenIdFrontFileKey String?
   seniorCitizenIdBackFileKey  String?
   seniorCitizenVerifiedAt     DateTime?
 
-  // Stay-specific retention information.
   idImagesRetainUntil DateTime?
   idImagesDeletedAt   DateTime?
 
@@ -190,6 +211,32 @@ model CheckInGuest {
 
   @@unique([checkInId, guestId])
   @@index([guestId])
+}
+
+model Payment {
+  id String @id @default(cuid())
+
+  checkInId String
+  checkIn   CheckIn @relation(fields: [checkInId], references: [id])
+
+  amount Decimal @db.Decimal(10, 2)
+
+  method PaymentMethod
+  status PaymentStatus @default(PAID)
+
+  referenceNumber String?
+  receiptNumber   String  @unique
+
+  receivedById String
+  receivedBy   User   @relation("PaymentReceivedBy", fields: [receivedById], references: [id])
+
+  paidAt           DateTime  @default(now())
+  receiptEmailedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([checkInId, paidAt])
 }
 
 model IdUploadSession {
