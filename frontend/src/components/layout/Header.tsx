@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { Button } from "../ui/button";
 import Image from "next/image";
+import { Login } from "../login/Login";
 
 export function Header() {
   return (
@@ -18,7 +19,7 @@ export function Header() {
 
         <nav className="hidden items-center gap-6 text-sm font-medium md:flex">
           <Link
-            href="/dashboard"
+            href="/"
             className="text-muted-foreground hover:text-foreground"
           >
             Dashboard
@@ -44,9 +45,7 @@ export function Header() {
         </nav>
 
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm">
-            Login
-          </Button>
+          <Login />
           <Button size="sm" asChild><Link href="/check-ins/new">New Check-in</Link></Button>
         </div>
       </div>
