@@ -1,11 +1,6 @@
 "use client";
 
-import {
-  type FormEvent,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useRef, useState } from "react";
 
 const CLIENT_MAX_FILE_SIZE = 20 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION = 1600;
@@ -39,13 +34,9 @@ export function MobileIdUploadForm({
   const [frontPreviewUrl, setFrontPreviewUrl] = useState("");
   const [backPreviewUrl, setBackPreviewUrl] = useState("");
 
-  const [frontFileKey, setFrontFileKey] = useState(
-    initialFrontFileKey ?? "",
-  );
+  const [frontFileKey, setFrontFileKey] = useState(initialFrontFileKey ?? "");
 
-  const [backFileKey, setBackFileKey] = useState(
-    initialBackFileKey ?? "",
-  );
+  const [backFileKey, setBackFileKey] = useState(initialBackFileKey ?? "");
 
   const [isUploading, setIsUploading] = useState(false);
   const [uploadStatus, setUploadStatus] = useState("");
@@ -53,6 +44,7 @@ export function MobileIdUploadForm({
   const frontInputRef = useRef<HTMLInputElement>(null);
   const backInputRef = useRef<HTMLInputElement>(null);
   const statusRef = useRef<HTMLDivElement>(null);
+  const sendButtonRef = useRef<HTMLButtonElement>(null);
 
   const isComplete = Boolean(frontFileKey && backFileKey);
 
@@ -109,9 +101,7 @@ export function MobileIdUploadForm({
     if (file.size > CLIENT_MAX_FILE_SIZE) {
       return `The selected image is ${formatFileSize(
         file.size,
-      )}. The maximum allowed size is ${formatFileSize(
-        CLIENT_MAX_FILE_SIZE,
-      )}.`;
+      )}. The maximum allowed size is ${formatFileSize(CLIENT_MAX_FILE_SIZE)}.`;
     }
 
     return null;
@@ -215,15 +205,9 @@ export function MobileIdUploadForm({
         MAX_IMAGE_DIMENSION / decodedImage.height,
       );
 
-      const outputWidth = Math.max(
-        1,
-        Math.round(decodedImage.width * scale),
-      );
+      const outputWidth = Math.max(1, Math.round(decodedImage.width * scale));
 
-      const outputHeight = Math.max(
-        1,
-        Math.round(decodedImage.height * scale),
-      );
+      const outputHeight = Math.max(1, Math.round(decodedImage.height * scale));
 
       const canvas = document.createElement("canvas");
 
@@ -233,49 +217,32 @@ export function MobileIdUploadForm({
       const context = canvas.getContext("2d");
 
       if (!context) {
-        throw new Error(
-          "The browser could not prepare the photo for upload.",
-        );
+        throw new Error("The browser could not prepare the photo for upload.");
       }
 
-      context.drawImage(
-        decodedImage.image,
-        0,
-        0,
-        outputWidth,
-        outputHeight,
-      );
+      context.drawImage(decodedImage.image, 0, 0, outputWidth, outputHeight);
 
-      const compressedBlob = await new Promise<Blob>(
-        (resolve, reject) => {
-          canvas.toBlob(
-            (blob) => {
-              if (!blob) {
-                reject(
-                  new Error("The photo could not be compressed."),
-                );
-                return;
-              }
+      const compressedBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error("The photo could not be compressed."));
+              return;
+            }
 
-              resolve(blob);
-            },
-            "image/jpeg",
-            JPEG_QUALITY,
-          );
-        },
-      );
+            resolve(blob);
+          },
+          "image/jpeg",
+          JPEG_QUALITY,
+        );
+      });
 
-      const originalName =
-        file.name.replace(/\.[^.]+$/, "") || "guest-id";
+      const originalName = file.name.replace(/\.[^.]+$/, "") || "guest-id";
 
-      return new File(
-        [compressedBlob],
-        `${originalName}.jpg`,
-        {
-          type: "image/jpeg",
-          lastModified: Date.now(),
-        },
-      );
+      return new File([compressedBlob], `${originalName}.jpg`, {
+        type: "image/jpeg",
+        lastModified: Date.now(),
+      });
     } catch (error) {
       console.error("Image processing failed:", error);
 
@@ -319,9 +286,7 @@ export function MobileIdUploadForm({
         );
       }
 
-      throw new Error(
-        "The server returned an invalid response.",
-      );
+      throw new Error("The server returned an invalid response.");
     }
 
     if (!response.ok) {
@@ -359,16 +324,12 @@ export function MobileIdUploadForm({
     }
 
     if (!frontFile && !frontFileKey) {
-      showStatus(
-        "Please select or take the front ID photo first.",
-      );
+      showStatus("Please select or take the front ID photo first.");
       return;
     }
 
     if (!backFile && !backFileKey) {
-      showStatus(
-        "Please select or take the back ID photo first.",
-      );
+      showStatus("Please select or take the back ID photo first.");
       return;
     }
 
@@ -387,14 +348,9 @@ export function MobileIdUploadForm({
        */
 
       if (frontFile) {
-        showStatus(
-          "Compressing and uploading the front ID photo...",
-        );
+        showStatus("Compressing and uploading the front ID photo...");
 
-        const frontResult = await uploadIdPhoto(
-          frontFile,
-          "front",
-        );
+        const frontResult = await uploadIdPhoto(frontFile, "front");
 
         completedFrontFileKey = frontResult.fileKey;
 
@@ -407,14 +363,9 @@ export function MobileIdUploadForm({
       }
 
       if (backFile) {
-        showStatus(
-          "Compressing and uploading the back ID photo...",
-        );
+        showStatus("Compressing and uploading the back ID photo...");
 
-        const backResult = await uploadIdPhoto(
-          backFile,
-          "back",
-        );
+        const backResult = await uploadIdPhoto(backFile, "back");
 
         completedBackFileKey = backResult.fileKey;
 
@@ -427,14 +378,10 @@ export function MobileIdUploadForm({
       }
 
       if (!completedFrontFileKey || !completedBackFileKey) {
-        throw new Error(
-          "One or more ID photos were not uploaded.",
-        );
+        throw new Error("One or more ID photos were not uploaded.");
       }
 
-      showStatus(
-        "Both ID photos were successfully sent to reception.",
-      );
+      showStatus("Both ID photos were successfully sent to reception.");
     } catch (error) {
       console.error("ID upload failed:", error);
 
@@ -448,36 +395,33 @@ export function MobileIdUploadForm({
     }
   }
 
-  function handleSubmit(
-    event: FormEvent<HTMLFormElement>,
-  ) {
-    event.preventDefault();
+  // Work around React's click handler not firing on this button.
+  // Rebind after each render to capture the latest selected files.
+  useEffect(() => {
+    const button = sendButtonRef.current;
+    if (!button) return;
 
-    void sendToReception();
-  }
+    const handleNativeClick = () => {
+      showStatus("Starting ID upload...");
+      void sendToReception();
+    };
+
+    button.addEventListener("click", handleNativeClick);
+    return () => button.removeEventListener("click", handleNativeClick);
+  });
 
   return (
-    <form
-      onSubmit={handleSubmit}
-      noValidate
-      className="space-y-6"
-    >
+    <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold">
-          Upload Guest ID
-        </h1>
+        <h1 className="text-2xl font-bold">Upload Guest ID</h1>
 
         <p className="mt-1 text-sm text-muted-foreground">
-          Take photos of the front and back, then send them
-          to reception.
+          Take photos of the front and back, then send them to reception.
         </p>
       </div>
 
       <section className="space-y-3 rounded-xl border p-4">
-        <label
-          htmlFor="frontId"
-          className="block text-sm font-medium"
-        >
+        <label htmlFor="frontId" className="block text-sm font-medium">
           Front of ID
         </label>
 
@@ -490,9 +434,7 @@ export function MobileIdUploadForm({
           capture="environment"
           disabled={isUploading}
           onChange={(event) => {
-            handleFrontFileChange(
-              event.currentTarget.files?.[0],
-            );
+            handleFrontFileChange(event.currentTarget.files?.[0]);
           }}
           className="block min-h-12 w-full cursor-pointer rounded-md border bg-background px-3 py-2 text-sm file:mr-3 file:rounded-md file:border-0 file:bg-muted file:px-3 file:py-2 file:text-sm file:font-medium disabled:cursor-not-allowed disabled:opacity-50"
         />
@@ -507,23 +449,17 @@ export function MobileIdUploadForm({
 
         {frontFile && (
           <p className="text-xs text-muted-foreground">
-            Selected: {frontFile.name} (
-            {formatFileSize(frontFile.size)})
+            Selected: {frontFile.name} ({formatFileSize(frontFile.size)})
           </p>
         )}
 
         {frontFileKey && !frontFile && (
-          <p className="text-sm font-medium text-green-600">
-            ✓ Front ID sent
-          </p>
+          <p className="text-sm font-medium text-green-600">✓ Front ID sent</p>
         )}
       </section>
 
       <section className="space-y-3 rounded-xl border p-4">
-        <label
-          htmlFor="backId"
-          className="block text-sm font-medium"
-        >
+        <label htmlFor="backId" className="block text-sm font-medium">
           Back of ID
         </label>
 
@@ -536,9 +472,7 @@ export function MobileIdUploadForm({
           capture="environment"
           disabled={isUploading}
           onChange={(event) => {
-            handleBackFileChange(
-              event.currentTarget.files?.[0],
-            );
+            handleBackFileChange(event.currentTarget.files?.[0]);
           }}
           className="block min-h-12 w-full cursor-pointer rounded-md border bg-background px-3 py-2 text-sm file:mr-3 file:rounded-md file:border-0 file:bg-muted file:px-3 file:py-2 file:text-sm file:font-medium disabled:cursor-not-allowed disabled:opacity-50"
         />
@@ -553,15 +487,12 @@ export function MobileIdUploadForm({
 
         {backFile && (
           <p className="text-xs text-muted-foreground">
-            Selected: {backFile.name} (
-            {formatFileSize(backFile.size)})
+            Selected: {backFile.name} ({formatFileSize(backFile.size)})
           </p>
         )}
 
         {backFileKey && !backFile && (
-          <p className="text-sm font-medium text-green-600">
-            ✓ Back ID sent
-          </p>
+          <p className="text-sm font-medium text-green-600">✓ Back ID sent</p>
         )}
       </section>
 
@@ -578,30 +509,24 @@ export function MobileIdUploadForm({
       )}
 
       <button
-        type="submit"
+        ref={sendButtonRef}
+        type="button"
         disabled={isUploading}
-        className="min-h-14 w-full touch-manipulation rounded-md bg-primary px-4 py-3 text-base font-medium text-primary-foreground shadow-sm transition-opacity disabled:cursor-not-allowed disabled:opacity-50"
-        style={{
-          WebkitTapHighlightColor: "transparent",
-          touchAction: "manipulation",
-        }}
+        className="relative z-50 min-h-14 w-full touch-manipulation rounded-md bg-blue-600 px-4 py-3 text-base font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
+        style={{ touchAction: "manipulation" }}
       >
-        {isUploading
-          ? "Sending..."
-          : "Send to reception"}
+        {isUploading ? "Sending..." : "Send to reception"}
       </button>
 
       {isComplete && (
         <div className="rounded-xl border bg-muted p-4 text-center">
-          <p className="font-semibold">
-            ID photos sent.
-          </p>
+          <p className="font-semibold">ID photos sent.</p>
 
           <p className="mt-1 text-sm text-muted-foreground">
             You can return to the reception desk.
           </p>
         </div>
       )}
-    </form>
+    </div>
   );
 }
