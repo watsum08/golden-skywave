@@ -4,8 +4,11 @@ import {
 } from "@prisma/client";
 import { notFound, redirect } from "next/navigation";
 
+import { requireBookingPage } from "@/lib/reservations/access";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
+import { Folio } from "@/components/check-ins/folio";
+import { chargeIds, folioQuery, outstanding } from "@/lib/folio";
 import { PaymentForm } from "@/components/check-ins/payment-form";
 
 function formatPeso(value: string): string {
@@ -26,6 +29,7 @@ export default async function CheckInPaymentPage({
     cancelError?: string;
   }>;
 }) {
+  await requireBookingPage();
   const { checkInId } = await params;
   const { cancelError } = await searchParams;
 
@@ -37,17 +41,18 @@ export default async function CheckInPaymentPage({
       select: {
         id: true,
         status: true,
+        reservationId: true,
         checkInDate: true,
         checkOutDate: true,
         totalGuests: true,
         seniorGuestCount: true,
-        subtotalAmount: true,
-        seniorDiscountAmount: true,
+        folioLines: folioQuery,
         finalAmount: true,
 
         room: {
           select: {
             roomNumber: true,
+            name: true,
             type: true,
           },
         },
@@ -76,9 +81,8 @@ export default async function CheckInPaymentPage({
             paidAt: "desc",
           },
           select: {
-            id: true,
+            id: true, amount: true,
           },
-          take: 1,
         },
       },
     });
@@ -87,7 +91,12 @@ export default async function CheckInPaymentPage({
     notFound();
   }
 
-  if (checkIn.payments[0]) {
+
+
+  const balance = outstanding(checkIn.finalAmount, checkIn.payments);
+  const pending = checkIn.status === CheckInStatus.PENDING_PAYMENT;
+  const payable = (pending || checkIn.status === CheckInStatus.CHECKED_IN) && balance.gt(0);
+  if (balance.isZero() && checkIn.payments[0]) {
     redirect(
       `/check-ins/${encodeURIComponent(
         checkIn.id,
@@ -113,12 +122,11 @@ export default async function CheckInPaymentPage({
       <div className="mx-auto max-w-3xl space-y-6">
         <div>
           <h1 className="text-3xl font-bold">
-            Check-In Payment
+            {pending ? "Check-in payment" : "Settle balance"}
           </h1>
 
           <p className="text-muted-foreground">
-            Confirm payment before completing
-            the check-in.
+            {pending ? "Confirm payment before completing the check-in." : "Collect the remaining balance for this stay."}
           </p>
         </div>
 
@@ -129,8 +137,7 @@ export default async function CheckInPaymentPage({
           </div>
         )}
 
-        {checkIn.status !==
-          CheckInStatus.PENDING_PAYMENT && (
+        {!payable && (
           <div className="rounded-lg border p-4 text-sm">
             This check-in is currently{" "}
             <strong>{checkIn.status}</strong>{" "}
@@ -161,7 +168,7 @@ export default async function CheckInPaymentPage({
                 </dt>
                 <dd className="text-right font-medium">
                   {checkIn.room.roomNumber} —{" "}
-                  {checkIn.room.type}
+                  {checkIn.room.name || checkIn.room.type}
                 </dd>
               </div>
 
@@ -192,47 +199,28 @@ export default async function CheckInPaymentPage({
 
             <dl className="mt-4 space-y-3 text-sm">
               <div className="flex justify-between gap-4">
-                <dt className="text-muted-foreground">
-                  Subtotal
-                </dt>
-                <dd className="font-medium">
-                  {formatPeso(
-                    checkIn.subtotalAmount.toString(),
-                  )}
-                </dd>
+                <dt>All charges</dt><dd>{formatPeso(checkIn.finalAmount.toString())}</dd>
               </div>
-
               <div className="flex justify-between gap-4">
-                <dt className="text-muted-foreground">
-                  Senior discount
-                </dt>
-                <dd className="font-medium">
-                  -
-                  {formatPeso(
-                    checkIn.seniorDiscountAmount.toString(),
-                  )}
-                </dd>
+                <dt>Already paid</dt><dd>{formatPeso(checkIn.finalAmount.minus(balance).toString())}</dd>
               </div>
-
-              <div className="flex justify-between gap-4 border-t pt-3 text-base">
-                <dt className="font-semibold">
-                  Total due
-                </dt>
-                <dd className="font-bold">
-                  {formatPeso(
-                    checkIn.finalAmount.toString(),
-                  )}
-                </dd>
+              <div className="flex justify-between gap-4 border-t pt-3 font-semibold">
+                <dt>Balance due</dt><dd>{formatPeso(balance.toString())}</dd>
               </div>
             </dl>
           </div>
         </div>
-
-        {checkIn.status ===
-          CheckInStatus.PENDING_PAYMENT && (
+        <section className="rounded-xl border bg-card p-5">
+          <h2 className="text-lg font-semibold">Guest folio</h2>
+          <Folio lines={checkIn.folioLines} />
+        </section>
+        {payable && (
           <PaymentForm
+            pending={pending}
+            expectedLines={chargeIds(checkIn.folioLines.filter(line => !line.paymentId))}
+            reserved={!!checkIn.reservationId}
             checkInId={checkIn.id}
-            totalAmount={checkIn.finalAmount.toString()}
+            totalAmount={balance.toFixed(2)}
             primaryGuestEmail={
               primaryGuest.email
             }

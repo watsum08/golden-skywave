@@ -1,47 +1,58 @@
-// prisma/seed.ts
-
-import { PrismaClient, RoomType } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
-import { Pool } from "pg";
+import { hotelRooms } from "./rooms";
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-});
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) throw new Error("DATABASE_URL is required.");
+const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString }) });
 
-const adapter = new PrismaPg(pool);
+async function syncRooms(tx: Prisma.TransactionClient) {
+  const numbers = hotelRooms.map(room => room.roomNumber);
+  if (new Set(numbers).size !== numbers.length) throw new Error("Duplicate room number.");
 
-const prisma = new PrismaClient({ adapter });
-
-async function main() {
-  await prisma.room.createMany({
-    data: [
-      {
-        roomNumber: "301",
-        type: RoomType.STANDARD,
-        floor: 3,
-        capacityAdults: 2,
-        capacityChildren: 1,
-        baseRatePerNight: 1500,
+  // Use the same lock order as reservation and check-in writes.
+  await tx.$queryRaw`SELECT id FROM "Room" WHERE "roomNumber" IN (${Prisma.join(numbers)}) ORDER BY id FOR UPDATE`;
+  const existing = await tx.room.findMany({
+    where: { roomNumber: { in: numbers } },
+    include: {
+      checkIns: {
+        where: { status: { in: ["CHECKED_IN", "PENDING_PAYMENT"] } },
+        select: { totalGuests: true },
       },
-      {
-        roomNumber: "302",
-        type: RoomType.DORM,
-        floor: 3,
-        capacityAdults: 10,
-        capacityChildren: 0,
-        baseRatePerNight: 350,
-      },
-    ],
-    skipDuplicates: true,
+      reservations: { where: { status: "CONFIRMED" }, select: { id: true }, take: 1 },
+    },
   });
+  const byNumber = new Map(existing.map(r => [r.roomNumber, r]));
+  const missing = hotelRooms.filter(r => !byNumber.has(r.roomNumber));
+  let updated = 0;
+  for (const spec of hotelRooms) {
+    const room = byNumber.get(spec.roomNumber);
+    if (!room) continue;
+    const { name, floor, type, capacityAdults, capacityChildren } = spec;
+    if (room.type !== type) throw new Error("Review the room type for " + room.roomNumber);
+    if (room.name === name && room.floor === floor &&
+        room.capacityAdults === capacityAdults && room.capacityChildren === capacityChildren) continue;
+
+    const guests = room.checkIns.reduce((n, stay) => n + stay.totalGuests, 0);
+    const limit = capacityAdults + capacityChildren;
+    if (guests > limit || (limit < room.capacityAdults + room.capacityChildren && room.reservations.length)) {
+      throw new Error("Review stays and reservations before reducing capacity for " + room.roomNumber);
+    }
+    // Keep the original ID, nightly rate, operational status and linked records.
+    await tx.room.update({
+      where: { id: room.id },
+      data: { name, floor, capacityAdults, capacityChildren },
+    });
+    updated++;
+  }
+  if (missing.length) await tx.room.createMany({ data: missing });
+  return { created: missing.length, updated, unchanged: existing.length - updated };
 }
 
-main()
-  .then(async () => {
-    await prisma.$disconnect();
+prisma.$transaction(syncRooms, { isolationLevel: "Serializable", timeout: 30000 })
+  .then(result => console.log("Room inventory", result))
+  .catch(error => {
+    console.error(error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error.message);
+    process.exitCode = 1;
   })
-  .catch(async (e) => {
-    console.error(e);
-    await prisma.$disconnect();
-    process.exit(1);
-  });
+  .finally(() => prisma.$disconnect());

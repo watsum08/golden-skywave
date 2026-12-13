@@ -1,6 +1,8 @@
+import { Folio } from "@/components/check-ins/folio";
 import { PaymentStatus } from "@prisma/client";
 import { notFound } from "next/navigation";
 
+import { requireBookingPage } from "@/lib/reservations/access";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { PrintReceiptButton } from "@/components/check-ins/print-receipt-button";
@@ -33,6 +35,7 @@ export default async function ReceiptPage({
     print?: string;
   }>;
 }) {
+  await requireBookingPage();
   const { checkInId, paymentId } = await params;
   const { print } = await searchParams;
 
@@ -45,6 +48,7 @@ export default async function ReceiptPage({
     select: {
       id: true,
       amount: true,
+      folioLines: { orderBy: { postedAt: "asc" } },
       method: true,
       referenceNumber: true,
       receiptNumber: true,
@@ -60,17 +64,17 @@ export default async function ReceiptPage({
       checkIn: {
         select: {
           id: true,
+          reservationId: true,
           checkInDate: true,
           checkOutDate: true,
           totalGuests: true,
           seniorGuestCount: true,
-          subtotalAmount: true,
-          seniorDiscountAmount: true,
-          finalAmount: true,
+
 
           room: {
             select: {
               roomNumber: true,
+              name: true,
               type: true,
             },
           },
@@ -94,6 +98,7 @@ export default async function ReceiptPage({
       },
     },
   });
+
 
   if (!payment) {
     notFound();
@@ -122,7 +127,7 @@ export default async function ReceiptPage({
           <PrintReceiptButton />
         </div>
 
-        <article className="rounded-xl border bg-white p-8 text-black shadow-sm print:border-0 print:p-0 print:shadow-none">
+        <article className="rounded-xl border bg-card p-8 text-card-foreground shadow-sm print:border-0 print:bg-white print:text-black print:p-0 print:shadow-none">
           <header className="border-b pb-6 text-center">
             <h2 className="text-2xl font-bold">Golden Sky Wave</h2>
 
@@ -152,7 +157,7 @@ export default async function ReceiptPage({
             <div className="flex justify-between gap-4">
               <dt>Room</dt>
               <dd className="text-right font-medium">
-                {payment.checkIn.room.roomNumber} — {payment.checkIn.room.type}
+                {payment.checkIn.room.roomNumber} — {payment.checkIn.room.name || payment.checkIn.room.type}
               </dd>
             </div>
 
@@ -174,19 +179,8 @@ export default async function ReceiptPage({
             )}
           </dl>
 
-          <dl className="mt-6 space-y-3 border-t pt-6 text-sm">
-            <div className="flex justify-between gap-4">
-              <dt>Subtotal</dt>
-              <dd>{formatPeso(payment.checkIn.subtotalAmount.toString())}</dd>
-            </div>
-
-            <div className="flex justify-between gap-4">
-              <dt>Senior Citizen discount</dt>
-              <dd>
-                -{formatPeso(payment.checkIn.seniorDiscountAmount.toString())}
-              </dd>
-            </div>
-
+          <Folio lines={payment.folioLines} receipt />
+          <dl className="text-sm">
             <div className="flex justify-between gap-4 border-t pt-3 text-lg font-bold">
               <dt>Total paid</dt>
               <dd>{formatPeso(payment.amount.toString())}</dd>

@@ -1,7 +1,19 @@
-import Link from "next/link";
+import Link from "@/components/layout/link";
 import { CheckInStatus, PaymentStatus } from "@prisma/client";
 import { notFound } from "next/navigation";
 
+import { activeBeds, bedInventory, openTasks } from "@/lib/housekeeping";
+import { ConfirmBeds } from "@/components/check-ins/confirm-beds";
+import { IdViewer } from "@/components/check-ins/id-viewer";
+import { documentFields, documentFor, matchesStayDocument, stayDocumentFields } from "@/lib/id-documents";
+import { guestBenefit, outstanding, folioQuery } from "@/lib/folio";
+import { iso, today } from "@/lib/reservations/calendar";
+import { Folio } from "@/components/check-ins/folio";
+import { DepositForm } from "@/components/check-ins/locker-deposits";
+import { supervisors } from "@/lib/staff-roles";
+import { PostCharge } from "@/components/check-ins/post-charge";
+import { masked } from "@/lib/guests";
+import { requireBookingPage } from "@/lib/reservations/access";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { Button } from "@/components/ui/button";
@@ -56,7 +68,7 @@ function formatOptional(value: string | null | undefined): string {
 
 function getFullName(guest: {
   firstName: string;
-  middleName: string | null;
+  middleName?: string | null;
   lastName: string;
 }): string {
   return [guest.firstName, guest.middleName, guest.lastName]
@@ -99,6 +111,7 @@ export default async function CheckInDetailsPage({
     checkOutError?: string;
   }>;
 }) {
+  const actor = await requireBookingPage();
   const { checkInId } = await params;
   const { cancelError, checkOutError } = await searchParams;
 
@@ -111,6 +124,7 @@ export default async function CheckInDetailsPage({
       status: true,
 
       roomRatePerNight: true,
+      reservationId: true,
 
       checkInDate: true,
       checkOutDate: true,
@@ -119,8 +133,14 @@ export default async function CheckInDetailsPage({
       totalGuests: true,
       seniorGuestCount: true,
 
-      subtotalAmount: true,
-      seniorDiscountAmount: true,
+      folioLines: folioQuery,
+      deposits: {
+        orderBy: { takenAt: "desc" },
+        include: {
+          takenBy: { select: { firstName: true, lastName: true } },
+          closedBy: { select: { firstName: true, lastName: true } },
+        },
+      },
       finalAmount: true,
 
       createdAt: true,
@@ -129,6 +149,7 @@ export default async function CheckInDetailsPage({
       room: {
         select: {
           roomNumber: true,
+          cleaningTasks: openTasks, checkIns: activeBeds,
           name: true,
           type: true,
           floor: true,
@@ -145,13 +166,10 @@ export default async function CheckInDetailsPage({
         },
         select: {
           id: true,
-          isPrimaryGuest: true,
+          isPrimaryGuest: true, bedNumber: true,
 
-          primaryIdType: true,
-          primaryIdNumber: true,
-
-          seniorDiscountEligible: true,
-          seniorCitizenIdNumber: true,
+          ...stayDocumentFields,
+          pwdVerifiedAt: true, pwdExpiresOn: true, pwdIdNumber: true,
 
           guest: {
             select: {
@@ -163,11 +181,8 @@ export default async function CheckInDetailsPage({
               email: true,
               nationality: true,
 
-              primaryIdType: true,
-              primaryIdNumber: true,
-
+              ...documentFields,
               isSeniorCitizen: true,
-              seniorCitizenIdNumber: true,
             },
           },
         },
@@ -198,18 +213,19 @@ export default async function CheckInDetailsPage({
     },
   });
 
+
   if (!checkIn) {
     notFound();
   }
+
 
   const primaryGuestEntry =
     checkIn.guests.find((entry) => {
       return entry.isPrimaryGuest;
     }) ?? checkIn.guests[0];
 
-  if (!primaryGuestEntry) {
-    throw new Error("The check-in has no linked guests.");
-  }
+  const primaryGuest = primaryGuestEntry?.guest;
+  const guestName = primaryGuest ? getFullName(primaryGuest) : "Guest not linked";
 
   const paidPayments = checkIn.payments.filter((payment) => {
     return payment.status === PaymentStatus.PAID;
@@ -217,7 +233,19 @@ export default async function CheckInDetailsPage({
 
   const latestPaidPayment = paidPayments[0];
 
-  const paymentStatus = paidPayments.length > 0 ? "Paid" : "Unpaid";
+  const balance = outstanding(checkIn.finalAmount, paidPayments);
+  const held = checkIn.deposits.filter(d => d.status === "HELD");
+  const depositProps = {
+    checkInId: checkIn.id, supervisor: supervisors.includes(actor.level),
+    version: checkIn.deposits.length, guests: checkIn.guests.map(g => ({ id: g.id, name: getFullName(g.guest) })),
+  };
+  const cancelled = checkIn.status === "CANCELLED";
+  const paymentStatus = cancelled ? "Cancelled" : balance.isZero() ? "Paid" : paidPayments.length ? "Balance due" : "Unpaid";
+  const day = today();
+  const eligible = checkIn.guests.flatMap(g => {
+    const benefit = guestBenefit(g, day);
+    return benefit ? [{ id: g.id, name: getFullName(g.guest), benefit }] : [];
+  });
 
   const latestReceiptHref = latestPaidPayment
     ? `/check-ins/${encodeURIComponent(
@@ -234,12 +262,17 @@ export default async function CheckInDetailsPage({
           .join(", ")
       : "—";
 
+  const missingBeds = checkIn.room.type === "DORM" && ["PENDING_PAYMENT", "CHECKED_IN"].includes(checkIn.status)
+    ? checkIn.guests.filter(g => g.bedNumber === null) : [];
+
   const totalRoomCapacity =
     checkIn.room.capacityAdults + checkIn.room.capacityChildren;
 
   return (
     <PageContainer>
       <div className="space-y-6">
+        {missingBeds.length > 0 && <ConfirmBeds id={checkIn.id} beds={bedInventory(checkIn.room).vacant}
+          guests={missingBeds.map(g => ({ field: "bed-" + g.id, name: getFullName(g.guest) }))} />}
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-3">
@@ -250,17 +283,22 @@ export default async function CheckInDetailsPage({
 
             <p className="text-muted-foreground">
               Room {checkIn.room.roomNumber} ·{" "}
-              {getFullName(primaryGuestEntry.guest)}
+              {guestName}
             </p>
           </div>
 
           <div className="flex flex-wrap gap-2">
-            {checkIn.status === CheckInStatus.PENDING_PAYMENT && (
+            {checkIn.reservationId && (
+              <Button asChild variant="outline">
+                <Link href={"/reservations/" + checkIn.reservationId}>View reservation</Link>
+              </Button>
+            )}
+            {["PENDING_PAYMENT", "CHECKED_IN"].includes(checkIn.status) && balance.gt(0) && (
               <Button asChild>
                 <Link
                   href={`/check-ins/${encodeURIComponent(checkIn.id)}/payment`}
                 >
-                  Go to payment
+                  {checkIn.status === "PENDING_PAYMENT" ? "Go to payment" : "Settle balance"}
                 </Link>
               </Button>
             )}
@@ -269,18 +307,20 @@ export default async function CheckInDetailsPage({
               <StayActionForm
                 action={cancelPendingStayAction}
                 checkInId={checkIn.id}
-                buttonText="Cancel pending check-in"
-                confirmationMessage="Cancel this pending check-in and release the room or dorm beds?"
+                buttonText={checkIn.reservationId ? "Return to reservation" : "Cancel pending check-in"}
+                confirmationMessage={checkIn.reservationId
+                  ? "Return to the reservation? The room or beds will stay reserved."
+                  : "Cancel this pending check-in and release the room or dorm beds?"}
                 variant="outline"
               />
             )}
 
-            {checkIn.status === CheckInStatus.CHECKED_IN && (
+            {!held.length && balance.isZero() && !!paidPayments.length && !missingBeds.length && checkIn.status === CheckInStatus.CHECKED_IN && (
               <StayActionForm
                 action={checkOutStayAction}
                 checkInId={checkIn.id}
                 buttonText="Check out"
-                confirmationMessage="Check out this stay and release the room or dorm beds?"
+                confirmationMessage="Check out this stay and send the room or dorm beds to housekeeping?"
               />
             )}
 
@@ -394,26 +434,9 @@ export default async function CheckInDetailsPage({
             <h2 className="text-lg font-semibold">Billing</h2>
 
             <dl className="mt-4 space-y-3 text-sm">
-              <DetailRow
-                label="Subtotal"
-                value={formatPeso(checkIn.subtotalAmount.toString())}
-              />
-
-              <DetailRow
-                label="Senior discount"
-                value={`-${formatPeso(
-                  checkIn.seniorDiscountAmount.toString(),
-                )}`}
-              />
-
-              <div className="flex justify-between gap-4 border-t pt-3">
-                <dt className="font-semibold">Final amount</dt>
-
-                <dd className="text-right font-bold">
-                  {formatPeso(checkIn.finalAmount.toString())}
-                </dd>
-              </div>
-
+              <DetailRow label="All charges" value={formatPeso(checkIn.finalAmount.toString())} />
+              <DetailRow label="Paid" value={formatPeso(checkIn.finalAmount.minus(balance).toString())} />
+              {!cancelled && <DetailRow label="Balance due" value={formatPeso(balance.toString())} />}
               <DetailRow label="Payment status" value={paymentStatus} />
 
               <DetailRow label="Receipt number(s)" value={receiptNumbers} />
@@ -421,28 +444,66 @@ export default async function CheckInDetailsPage({
           </section>
         </div>
 
+        {!!held.length && <p className="rounded-lg border border-primary bg-accent p-3 text-sm text-primary">
+          Settle {held.length} locker {held.length === 1 ? "deposit" : "deposits"} before checkout.
+          {" "}<a className="underline" href="#deposits">Review deposits</a>
+        </p>}
+        {!cancelled && <section className="rounded-xl border bg-card p-5 shadow-sm">
+          <h2 className="text-lg font-semibold">Guest folio</h2>
+          <Folio lines={checkIn.folioLines} />
+          {checkIn.status === "CHECKED_IN" &&
+            <PostCharge key={checkIn.folioLines.length} checkInId={checkIn.id} version={checkIn.folioLines.length}
+              start={checkIn.checkOutDate ? iso(checkIn.checkOutDate) : null} day={iso(day)}
+              rate={checkIn.room.baseRatePerNight.toFixed(2)} dorm={checkIn.room.type === "DORM"}
+              count={checkIn.totalGuests} eligible={eligible}
+              expired={eligible.length < checkIn.guests.filter(g => g.seniorDiscountEligible || g.pwdVerifiedAt).length} />}
+        </section>}
+
+        {(checkIn.status === "CHECKED_IN" || !!checkIn.deposits.length) && (
+          <section id="deposits" className="scroll-mt-36 space-y-4 rounded-xl border bg-card p-5 shadow-sm">
+            <div className="flex flex-wrap justify-between gap-2">
+              <h2 className="text-lg font-semibold">Locker lock deposits</h2>
+              <span className="text-primary">{formatPeso(String(held.length * 100))} cash held</span>
+            </div>
+            <p className="text-sm text-muted-foreground">Refundable cash held separately from the guest bill.</p>
+            {checkIn.status === "CHECKED_IN" && <DepositForm key={depositProps.version} {...depositProps} />}
+            {checkIn.deposits.map(d => (
+              <div key={d.id} className="space-y-2 border-t pt-3 text-sm">
+                <p className="font-semibold">
+                  Lock {d.lockNumber} · {depositProps.guests.find(g => g.id === d.guestEntryId)?.name} · {formatPeso(d.amount.toString())}
+                  {" · "}{d.status === "LOST" ? "Lost · retained for accounting review" : formatEnumLabel(d.status)}
+                </p>
+                <p>Received by {getFullName(d.takenBy)} · {formatDateTime(d.takenAt)}</p>
+                {d.closedBy && d.closedAt && <p>
+                  {d.status === "RETURNED" ? "Returned by" : "Loss recorded by"} {getFullName(d.closedBy)} · {formatDateTime(d.closedAt)} {d.reason}
+                </p>}
+                {d.status === "HELD" && <DepositForm {...depositProps} depositId={d.id} />}
+              </div>
+            ))}
+          </section>
+        )}
         <section className="rounded-xl border bg-card p-5 shadow-sm">
           <h2 className="text-lg font-semibold">Primary Guest</h2>
 
           <dl className="mt-4 grid gap-3 text-sm md:grid-cols-2">
             <DetailRow
               label="Name"
-              value={getFullName(primaryGuestEntry.guest)}
+              value={guestName}
             />
 
             <DetailRow
               label="Nationality"
-              value={formatOptional(primaryGuestEntry.guest.nationality)}
+              value={formatOptional(primaryGuest?.nationality ?? null)}
             />
 
             <DetailRow
               label="Phone"
-              value={formatOptional(primaryGuestEntry.guest.phoneNumber)}
+              value={formatOptional(primaryGuest?.phoneNumber ?? null)}
             />
 
             <DetailRow
               label="Email"
-              value={formatOptional(primaryGuestEntry.guest.email)}
+              value={formatOptional(primaryGuest?.email ?? null)}
             />
           </dl>
         </section>
@@ -465,8 +526,8 @@ export default async function CheckInDetailsPage({
                   <th className="py-3 pr-4 font-medium">Nationality</th>
                   <th className="py-3 pr-4 font-medium">Primary ID type</th>
                   <th className="py-3 pr-4 font-medium">Primary ID number</th>
-                  <th className="py-3 pr-4 font-medium">Senior citizen</th>
-                  <th className="py-3 pr-4 font-medium">Senior ID number</th>
+                  <th className="py-3 pr-4 font-medium">Discount</th>
+                  <th className="py-3 pr-4 font-medium">Discount ID</th>
                 </tr>
               </thead>
 
@@ -486,9 +547,12 @@ export default async function CheckInDetailsPage({
                     <tr key={entry.id} className="border-b last:border-0">
                       <td className="py-3 pr-4 align-top">
                         <div className="font-medium">
-                          {getFullName(entry.guest)}
+                          <Link className="text-primary hover:underline" href={"/guests/" + entry.guest.id}>
+                              {getFullName(entry.guest)}
+                            </Link>
                         </div>
 
+                        {entry.bedNumber && <p className="text-primary">Bed {entry.bedNumber}</p>}
                         {entry.isPrimaryGuest && (
                           <div className="text-xs text-muted-foreground">
                             Primary guest
@@ -505,17 +569,28 @@ export default async function CheckInDetailsPage({
                       </td>
 
                       <td className="py-3 pr-4 align-top">
-                        {formatOptional(primaryIdNumber)}
+                        {masked(primaryIdNumber)}
+                        {checkIn.status === "CHECKED_IN" && matchesStayDocument(entry, "primary", documentFor(entry.guest, "primary")) &&
+                          <div><IdViewer guest={entry.guest.id} context={{ kind: "stay", stay: checkIn.id }} /></div>}
+                        {entry.primaryIdExpiresOn && <p className="text-xs text-muted-foreground">
+                          Valid through {formatDateOnly(entry.primaryIdExpiresOn)}
+                        </p>}
                       </td>
 
                       <td className="py-3 pr-4 align-top">
-                        {entry.seniorDiscountEligible ? "Yes" : "No"}
+                        {entry.seniorDiscountEligible ? "Senior" : entry.pwdVerifiedAt ? "PWD" : "—"}
                       </td>
 
                       <td className="py-3 pr-4 align-top">
-                        {entry.seniorDiscountEligible
-                          ? formatOptional(seniorCitizenIdNumber)
+                        {entry.pwdVerifiedAt ? masked(entry.pwdIdNumber) : entry.seniorDiscountEligible
+                          ? masked(seniorCitizenIdNumber)
                           : "—"}
+                        {checkIn.status === "CHECKED_IN" && matchesStayDocument(entry, "senior", documentFor(entry.guest, "senior")) &&
+                          <div><IdViewer guest={entry.guest.id} documentKind="senior" context={{ kind: "stay", stay: checkIn.id }} /></div>}
+                        {entry.seniorDiscountEligible && entry.seniorCitizenIdExpiresOn &&
+                          <p className="text-xs text-muted-foreground">
+                            Valid through {formatDateOnly(entry.seniorCitizenIdExpiresOn)}
+                          </p>}
                       </td>
                     </tr>
                   );
@@ -525,9 +600,7 @@ export default async function CheckInDetailsPage({
           </div>
 
           <p className="mt-4 text-xs text-muted-foreground">
-            ID images are intentionally not displayed on this page yet. Add
-            protected image routes before exposing uploaded ID files in the PMS
-            UI.
+            ID numbers are masked. Primary ID views are logged and close after 30 seconds.
           </p>
         </section>
 

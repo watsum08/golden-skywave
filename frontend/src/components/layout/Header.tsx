@@ -1,53 +1,54 @@
-import Link from "next/link";
+"use client";
+
+import Link from "@/components/layout/link";
+import { usePathname } from "next/navigation";
 import { Button } from "../ui/button";
 import Image from "next/image";
 import { Login } from "../login/Login";
+import { supervisors } from "@/lib/staff-roles";
+import type { UserLevel } from "@prisma/client";
 
-export function Header() {
+type Staff = { name: string; level: UserLevel; change: boolean; remaining: number };
+
+export function Header({ staff }: { staff: Staff | null }) {
+  const pathname = usePathname();
+  if (pathname.startsWith("/id-upload/")) return null;
+  const desk = staff && !staff.change && staff.level !== "HOUSEKEEPING";
+  const navigation = [
+    { href: "/", label: "Dashboard" },
+    { href: "/reservations", label: "Reservations" },
+    { href: "/guests", label: "Guests" },
+    { href: "/rooms", label: "Rooms" },
+    { href: "/housekeeping", label: "Housekeeping" },
+  ];
+
   return (
-    <header className="sticky top-0 z-50 border-b bg-background/80 backdrop-blur mb-4">
-      <div className="mx-auto flex h-16 items-center justify-between p-8">
-        <Link href="/" className="text-xl font-semibold tracking-tight">
-          <Image
-            src="/img/goldenskywave-logo.png"
-            alt="Golden Sky Wave Logo"
-            width={48}
-            height={48}
-            loading="eager"
-          />
+    <header className="sticky top-0 z-50 border-b bg-background text-foreground print:hidden">
+      <div className="mx-auto flex min-h-16 max-w-[1600px] flex-wrap items-center justify-between gap-2 px-4 py-2 sm:px-6 lg:min-h-20 lg:px-10">
+        <Link href={!staff ? "/login" : desk ? "/" : staff.change ? "/account" : "/housekeeping"}
+          className="flex items-center gap-2 font-heading text-xl font-bold">
+          <Image src="/img/goldenskywave-logo.png" alt="Golden Sky Wave" width={48} height={48} loading="eager" />
+          <span aria-hidden="true" className="hidden xl:inline">Golden Sky Wave</span>
         </Link>
-
-        <nav className="hidden items-center gap-6 text-sm font-medium md:flex">
-          <Link
-            href="/"
-            className="text-muted-foreground hover:text-foreground"
-          >
-            Dashboard
-          </Link>
-          <Link
-            href="/reservations"
-            className="text-muted-foreground hover:text-foreground"
-          >
-            Reservations
-          </Link>
-          <Link
-            href="/guests"
-            className="text-muted-foreground hover:text-foreground"
-          >
-            Guests
-          </Link>
-          <Link
-            href="/rooms"
-            className="text-muted-foreground hover:text-foreground"
-          >
-            Rooms
-          </Link>
-        </nav>
-
-        <div className="flex items-center gap-2">
-          <Login />
-          <Button size="sm" asChild><Link href="/check-ins/new">New Check-in</Link></Button>
-        </div>
+        {staff && !staff.change && (
+          <nav aria-label="Main" className="order-last flex w-full flex-wrap justify-between gap-2 text-xs font-medium sm:text-sm lg:order-none lg:w-auto lg:gap-4">
+            {(desk ? navigation : navigation.slice(-2)).map(({ href, label }) => (
+              <Link key={href} href={href}
+                aria-current={pathname === href || pathname.startsWith(href + "/") ? "page" : undefined}
+                className="border-b border-transparent py-2 hover:text-primary aria-[current=page]:border-primary aria-[current=page]:text-primary">
+                {label}
+              </Link>
+            ))}
+          </nav>
+        )}
+        {staff && <div className="flex items-center gap-2">
+          <Login name={staff.name} remaining={staff.remaining} admin={!staff.change && staff.level === "ADMIN"}
+            audit={!staff.change && supervisors.includes(staff.level)} />
+          {desk && <>
+            <Button size="sm" variant="outline" asChild><Link href="/reservations/new">Reserve</Link></Button>
+            <Button size="sm" asChild><Link href="/check-ins/new">Check-in</Link></Button>
+          </>}
+        </div>}
       </div>
     </header>
   );

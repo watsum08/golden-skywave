@@ -10,6 +10,8 @@ enum UserLevel {
   VIEWER
   RECEPTIONIST
   ADMIN
+  MANAGER
+  HOUSEKEEPING
 }
 
 enum IdType {
@@ -63,16 +65,55 @@ model User {
   firstName String
   lastName  String
 
-  email    String    @unique
-  password String
+  email    String?   @unique
+  password String?
+  removedAt DateTime?
   level    UserLevel @default(VIEWER)
+  active Boolean @default(false)
+  mustChangePassword Boolean @default(true)
+  failedLogins Int @default(0)
+  lockedUntil DateTime?
+  sessions StaffSession[]
+  activity StaffEvent[]
+  uploads IdUploadSession[]
+  cleaningAssignments CleaningTask[]
+  maintenanceReports MaintenanceReport[]
 
   checkInsCreated  CheckIn[] @relation("CheckInCreatedBy")
   checkInsUpdated  CheckIn[] @relation("CheckInUpdatedBy")
   paymentsReceived Payment[] @relation("PaymentReceivedBy")
+  depositsTaken LockerDeposit[] @relation("DepositTaken")
+  depositsClosed LockerDeposit[] @relation("DepositClosed")
+  folioLines FolioLine[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  reservationsCreated Reservation[]
+  reservationEvents ReservationEvent[]
+}
+
+model StaffSession {
+  tokenHash String @id
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  lastActive DateTime @default(now())
+  expiresAt DateTime
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model StaffEvent {
+  id String @id @default(cuid())
+  actorId String?
+  actor User? @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  action String
+  target String?
+  reason String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([actorId, createdAt])
 }
 
 model Guest {
@@ -104,6 +145,12 @@ model Guest {
   seniorCitizenIdBackFileKey  String?
   seniorCitizenVerifiedAt     DateTime?
 
+  primaryIdExpiresOn         DateTime? @db.Date
+  seniorCitizenIdExpiresOn   DateTime? @db.Date
+  seniorIdImagesRetainUntil  DateTime?
+  seniorIdImagesDeletedAt    DateTime?
+
+  // Primary ID photos only. Reuse never changes their original deadline.
   idImagesRetainUntil DateTime?
   idImagesDeletedAt   DateTime?
 
@@ -133,9 +180,12 @@ model Room {
   status RoomStatus @default(AVAILABLE)
 
   checkIns CheckIn[]
+  cleaningTasks CleaningTask[]
+  maintenanceReports MaintenanceReport[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  reservations Reservation[]
 }
 
 model CheckIn {
@@ -143,6 +193,7 @@ model CheckIn {
 
   roomId String
   room   Room   @relation(fields: [roomId], references: [id])
+  cleaningTasks CleaningTask[]
 
   status CheckInStatus @default(PENDING_PAYMENT)
 
@@ -168,6 +219,8 @@ model CheckIn {
 
   guests   CheckInGuest[]
   payments Payment[]
+  deposits LockerDeposit[]
+  folioLines FolioLine[]
 
   createdById String
   createdBy   User   @relation("CheckInCreatedBy", fields: [createdById], references: [id])
@@ -178,12 +231,17 @@ model CheckIn {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  reservationId String?
+  reservation   Reservation? @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+
   @@index([roomId, checkInDate])
   @@index([roomId, status])
+  @@index([reservationId])
 }
 
 model CheckInGuest {
   id String @id @default(cuid())
+  bedNumber Int?
 
   checkInId String
   checkIn   CheckIn @relation(fields: [checkInId], references: [id], onDelete: Cascade)
@@ -199,11 +257,22 @@ model CheckInGuest {
   primaryIdBackFileKey  String?
 
   seniorDiscountEligible      Boolean   @default(false)
+  pwdVerifiedAt               DateTime?
+  pwdIdNumber                 String?
+  pwdExpiresOn                DateTime? @db.Date
+  discountedExtras            FolioLine[]
+  deposits                    LockerDeposit[]
   seniorCitizenIdNumber       String?
   seniorCitizenIdFrontFileKey String?
   seniorCitizenIdBackFileKey  String?
   seniorCitizenVerifiedAt     DateTime?
 
+  primaryIdExpiresOn         DateTime? @db.Date
+  seniorCitizenIdExpiresOn   DateTime? @db.Date
+  seniorIdImagesRetainUntil  DateTime?
+  seniorIdImagesDeletedAt    DateTime?
+
+  // Primary ID photos only. Reuse never changes their original deadline.
   idImagesRetainUntil DateTime?
   idImagesDeletedAt   DateTime?
 
@@ -211,6 +280,49 @@ model CheckInGuest {
 
   @@unique([checkInId, guestId])
   @@index([guestId])
+}
+
+enum CleaningStage {
+  NEEDED
+  CLEANING
+  INSPECTION
+  READY
+}
+
+model CleaningTask {
+  id String @id @default(cuid())
+  roomId String
+  room Room @relation(fields: [roomId], references: [id])
+  // Bed zero represents a whole private room.
+  bedNumber Int @default(0)
+  checkInId String?
+  checkIn CheckIn? @relation(fields: [checkInId], references: [id], onDelete: Restrict)
+  stage CleaningStage @default(NEEDED)
+  assigneeId String?
+  assignee User? @relation(fields: [assigneeId], references: [id], onDelete: Restrict)
+  version Int @default(1)
+  createdAt DateTime @default(now())
+  startedAt DateTime?
+  finishedAt DateTime?
+  readyAt DateTime?
+
+  @@index([roomId, stage])
+  @@index([checkInId])
+}
+
+model MaintenanceReport {
+  id String @id @default(cuid())
+  roomId String
+  room Room @relation(fields: [roomId], references: [id])
+  reporterId String
+  reporter User @relation(fields: [reporterId], references: [id])
+  note String
+  photo Bytes?
+  createdAt DateTime @default(now())
+  resolvedAt DateTime?
+  blocksRoom Boolean @default(false)
+
+  @@index([roomId, resolvedAt])
 }
 
 model Payment {
@@ -232,6 +344,7 @@ model Payment {
 
   paidAt           DateTime  @default(now())
   receiptEmailedAt DateTime?
+  folioLines FolioLine[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -239,8 +352,62 @@ model Payment {
   @@index([checkInId, paidAt])
 }
 
+model LockerDeposit {
+  id String @id @default(cuid())
+  checkInId String
+  checkIn CheckIn @relation(fields: [checkInId], references: [id], onDelete: Restrict)
+  guestEntryId String
+  guestEntry CheckInGuest @relation(fields: [guestEntryId], references: [id], onDelete: Restrict)
+  lockNumber String
+  amount Decimal @default(100) @db.Decimal(10, 2)
+  status String @default("HELD")
+  takenById String
+  takenBy User @relation("DepositTaken", fields: [takenById], references: [id], onDelete: Restrict)
+  takenAt DateTime @default(now())
+  closedById String?
+  closedBy User? @relation("DepositClosed", fields: [closedById], references: [id], onDelete: Restrict)
+  closedAt DateTime?
+  reason String?
+
+  @@index([checkInId, status])
+}
+
+model FolioLine {
+  id String @id @default(cuid())
+  checkInId String
+  checkIn CheckIn @relation(fields: [checkInId], references: [id], onDelete: Restrict)
+  postedById String
+  postedBy User @relation(fields: [postedById], references: [id], onDelete: Restrict)
+  postedAt DateTime @default(now())
+  paymentId String?
+  payment Payment? @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  kind String
+  catalogCode String?
+  beneficiaryId String?
+  beneficiary CheckInGuest? @relation(fields: [beneficiaryId], references: [id], onDelete: Restrict)
+  description String
+  startsOn DateTime? @db.Date
+  endsOn DateTime? @db.Date
+  quantity Int
+  unitPrice Decimal @db.Decimal(10, 2)
+  gross Decimal @db.Decimal(10, 2)
+  taxMode String
+  seniorDiscount Decimal @db.Decimal(10, 2)
+  pwdDiscount Decimal @db.Decimal(10, 2)
+  walkInDiscount Decimal @db.Decimal(10, 2)
+  vatRemoved Decimal @db.Decimal(10, 2)
+  vat Decimal @db.Decimal(10, 2)
+  exempt Decimal @db.Decimal(10, 2)
+  amount Decimal @db.Decimal(10, 2)
+
+  @@index([checkInId, postedAt])
+  @@index([paymentId])
+}
+
 model IdUploadSession {
   id String @id @default(cuid())
+  ownerId String?
+  owner User? @relation(fields: [ownerId], references: [id], onDelete: Cascade)
 
   token String @unique
 
@@ -252,4 +419,54 @@ model IdUploadSession {
   updatedAt DateTime @updatedAt
 
   @@index([expiresAt])
+}
+
+enum ReservationStatus {
+  CONFIRMED
+  CONVERTED
+  CANCELLED
+  NO_SHOW
+}
+
+model Reservation {
+  id               String            @id @default(cuid())
+  confirmationCode String            @unique
+  requestHash      String
+  requestId        String            @unique @db.Uuid
+  status           ReservationStatus @default(CONFIRMED)
+  version          Int               @default(1)
+  roomId           String
+  room             Room              @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  arrival          DateTime          @db.Date
+  departure        DateTime          @db.Date
+  guestCount       Int
+  leadFirstName    String
+  leadLastName     String
+  phone            String?
+  email            String?
+  nightlyRate      Decimal           @db.Decimal(10, 2)
+  createdById      String
+  createdBy        User              @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  attempts         CheckIn[]
+  events           ReservationEvent[]
+
+  @@index([roomId, status, arrival, departure])
+  @@index([status, arrival])
+  @@index([leadLastName, leadFirstName])
+}
+
+model ReservationEvent {
+  id            String            @id @default(cuid())
+  reservationId String
+  reservation   Reservation       @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  actorId       String
+  actor         User              @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  version       Int
+  status        ReservationStatus
+  reason        String?
+  createdAt     DateTime          @default(now())
+
+  @@unique([reservationId, version])
 }

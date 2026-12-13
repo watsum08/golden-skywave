@@ -6,11 +6,11 @@ import {
 } from "react";
 
 import {
-  cancelPendingCheckInAction,
   recordPaymentAction,
   type PaymentActionState,
 } from "@/app/check-ins/[checkInId]/payment/actions";
-import { Button } from "@/components/ui/button";
+import { cancelPendingStayAction } from "@/app/check-ins/[checkInId]/actions";
+import { SubmitButton } from "@/components/ui/submit-button";
 import {
   Card,
   CardContent,
@@ -28,15 +28,20 @@ export function PaymentForm({
   checkInId,
   totalAmount,
   primaryGuestEmail,
+  reserved,
+  pending,
+  expectedLines,
 }: {
   checkInId: string;
   totalAmount: string;
   primaryGuestEmail: string | null;
+  reserved: boolean;
+  pending: boolean;
+  expectedLines: string;
 }) {
   const [
     state,
     formAction,
-    isSubmitting,
   ] = useActionState(
     recordPaymentAction,
     initialState,
@@ -73,6 +78,8 @@ export function PaymentForm({
           action={formAction}
           className="space-y-4"
         >
+          <input type="hidden" name="expectedBalance" value={totalAmount} />
+          <input type="hidden" name="expectedLines" value={expectedLines} />
           <input
             type="hidden"
             name="checkInId"
@@ -93,7 +100,6 @@ export function PaymentForm({
                   event.target.value,
                 )
               }
-              className="border-input bg-background focus-visible:ring-ring flex h-9 w-full rounded-md border px-3 py-1 text-sm shadow-xs focus-visible:ring-1 focus-visible:outline-none"
               required
             >
               <option value="CASH">
@@ -143,18 +149,12 @@ export function PaymentForm({
             </p>
           </div>
 
-          <Button
-            type="submit"
-            className="w-full"
-            disabled={isSubmitting}
-          >
-            {isSubmitting
-              ? "Recording payment..."
-              : "Complete Payment"}
-          </Button>
+          <SubmitButton pendingLabel="Recording payment…" className="w-full">
+            Complete Payment
+          </SubmitButton>
         </form>
 
-        <div className="border-t pt-4">
+        {pending && <div className="border-t pt-4">
           <p className="mb-3 text-xs text-muted-foreground">
             {primaryGuestEmail
               ? `The receipt can later be emailed to ${primaryGuestEmail}.`
@@ -163,12 +163,13 @@ export function PaymentForm({
 
           <form
             action={
-              cancelPendingCheckInAction
+              cancelPendingStayAction
             }
             onSubmit={(event) => {
               const confirmed =
                 window.confirm(
-                  "Cancel this pending check-in and release the room or dorm beds?",
+                  reserved ? "Return to the reservation? The room or beds will stay reserved." :
+                    "Cancel this pending check-in and release the room or dorm beds?",
                 );
 
               if (!confirmed) {
@@ -176,21 +177,22 @@ export function PaymentForm({
               }
             }}
           >
+            <input type="hidden" name="origin" value="payment" />
             <input
               type="hidden"
               name="checkInId"
               value={checkInId}
             />
 
-            <Button
-              type="submit"
+            <SubmitButton
+              pendingLabel={reserved ? "Returning to reservation…" : "Cancelling check-in…"}
               variant="outline"
               className="w-full"
             >
-              Cancel Pending Check-In
-            </Button>
+              {reserved ? "Return to reservation" : "Cancel Pending Check-In"}
+            </SubmitButton>
           </form>
-        </div>
+        </div>}
       </CardContent>
     </Card>
   );

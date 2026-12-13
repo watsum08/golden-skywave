@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import { staffSession } from "@/lib/staff";
 import { Header } from "@/components/layout/Header";
-import { PageContainer } from "@/components/layout/PageContainer";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -25,23 +25,26 @@ export const metadata: Metadata = {
 export const viewport = {
   width: "device-width",
   initialScale: 1,
-  maximumScale: 1,
+  colorScheme: "dark",
+  themeColor: "#191f26",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const actor = await staffSession();
   return (
-    <html lang="en">
+    <html lang="en" className="dark">
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
-        <PageContainer>
-          <Header />
-          {children}
-        </PageContainer>
+        <Header staff={actor ? {
+          name: actor.firstName + " " + actor.lastName, level: actor.level, change: actor.mustChangePassword,
+          remaining: Math.max(0, actor.deadline - Date.now()),
+        } : null} />
+        {children}
       </body>
     </html>
   );

@@ -2,9 +2,9 @@
 
 import type { ComponentProps } from "react";
 
-import { Button } from "@/components/ui/button";
+import { SubmitButton } from "@/components/ui/submit-button";
 
-type ButtonVariant = ComponentProps<typeof Button>["variant"];
+type ButtonVariant = ComponentProps<typeof SubmitButton>["variant"];
 
 export function StayActionForm({
   action,
@@ -32,9 +32,9 @@ export function StayActionForm({
     >
       <input type="hidden" name="checkInId" value={checkInId} />
 
-      <Button type="submit" variant={variant}>
+      <SubmitButton pendingLabel="Updating stay…" variant={variant}>
         {buttonText}
-      </Button>
+      </SubmitButton>
     </form>
   );
 }

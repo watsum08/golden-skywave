@@ -10,6 +10,16 @@ import {
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
+import {
+  documentFields, documentFor, documentSummary, retentionDeadline, savedPair, type Documents,
+} from "@/lib/id-documents";
+import { resolveGuest } from "@/lib/guests";
+import { activeBeds, bedInventory, openTasks, validateBeds } from "@/lib/housekeeping";
+import { logEvent } from "@/lib/staff";
+import { bookingActor } from "@/lib/reservations/access";
+import { BookingError, today } from "@/lib/reservations/calendar";
+import { availableOffers, changeBooking, checkVersion, inventoryTransaction, lockBooking, lockRooms } from "@/lib/reservations/inventory";
+import { priceCharge } from "@/lib/billing";
 import { prisma } from "@/lib/prisma";
 
 export type CreateCheckInState = {
@@ -17,7 +27,7 @@ export type CreateCheckInState = {
 };
 
 type CompleteUploadSession = {
-  token: string;
+  retainUntil: Date;
   idFrontFileKey: string;
   idBackFileKey: string;
 };
@@ -30,8 +40,12 @@ type ParsedGuest = {
   nationality: string;
   primaryIdType: IdType;
   primaryIdNumber: string;
-  primaryUploadSessionToken: string;
+  primaryIdExpiresOn: Date;
+  primaryUploadSessionToken: string | null;
+  seniorCitizenIdExpiresOn: Date | null;
   isSeniorCitizen: boolean;
+  pwdIdNumber: string | null;
+  pwdExpiresOn: Date | null;
   seniorCitizenIdNumber: string | null;
   seniorUploadSessionToken: string | null;
 };
@@ -42,11 +56,6 @@ class CheckInActionError extends Error {
     this.name = "CheckInActionError";
   }
 }
-
-const ACTIVE_CHECK_IN_STATUSES: CheckInStatus[] = [
-  CheckInStatus.PENDING_PAYMENT,
-  CheckInStatus.CHECKED_IN,
-];
 
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
 
@@ -110,7 +119,52 @@ function parseIdType(value: string): IdType {
   return value as IdType;
 }
 
-function parseGuests(formData: FormData, guestCount: number): ParsedGuest[] {
+function validThrough(form: FormData, field: string, label: string) {
+  const value = getOptionalString(form, field);
+  if (!value) throw new CheckInActionError(label + " expiry date is required.");
+  const expiry = parseDateOnly(value, label + " expiry date");
+  if (expiry < today()) throw new CheckInActionError(label + " has expired. Enter a valid ID and upload fresh photos.");
+  return expiry;
+}
+
+// Resolve masked values on the server. Never send stored numbers or storage keys to the browser.
+// Perform storage I/O before locking inventory. resolveGuest rechecks the profile version under transaction.
+async function prepareSavedIds(form: FormData, count: number) {
+  const profiles = new Map<number, Documents>();
+  if (count > Array.from(form.keys()).length) throw new CheckInActionError("Incomplete guest data.");
+  for (let i = 0; i < count; i++) {
+    const prefix = "guests." + i + ".";
+    const primary = form.get(prefix + "reusePrimary") === "yes";
+    const senior = form.get(prefix + "isSeniorCitizen") === "on" && form.get(prefix + "reuseSenior") === "yes";
+    if (!primary && !senior) continue;
+    const profile = await prisma.guest.findUnique({
+      where: {
+        id: getRequiredString(form, prefix + "profile"),
+        updatedAt: new Date(getRequiredString(form, prefix + "version")),
+      },
+      select: documentFields,
+    });
+    if (!profile) throw new CheckInActionError("Guest profile changed. Review the match again.");
+    for (const side of ["primary", "senior"] as const) {
+      if (side === "primary" ? !primary : !senior) continue;
+      const doc = documentFor(profile, side);
+      const label = "Guest " + (i + 1) + " " + side + " ID";
+      const info = await documentSummary(doc);
+      if (info.reason) throw new CheckInActionError(label + ": " + info.reason + " Upload both sides again.");
+      const field = prefix + (side === "primary" ? "primaryIdNumber" : "seniorCitizenIdNumber");
+      if (form.has(field) || form.has(prefix + side + "UploadSessionToken"))
+        throw new CheckInActionError(label + " cannot combine a new ID with saved photos.");
+      if (side === "primary") {
+        if (form.get(prefix + "replaceDocument") === "yes" || form.get(prefix + "primaryIdType") !== doc.type)
+          throw new CheckInActionError("A changed ID requires new photos.");
+      }
+    }
+    profiles.set(i, profile);
+  }
+  return profiles;
+}
+
+function parseGuests(formData: FormData, guestCount: number, saved: Map<number, Documents>): ParsedGuest[] {
   const guests: ParsedGuest[] = [];
 
   for (let index = 0; index < guestCount; index += 1) {
@@ -120,6 +174,15 @@ function parseGuests(formData: FormData, guestCount: number): ParsedGuest[] {
     const isSeniorCitizen =
       formData.get(`${prefix}.isSeniorCitizen`) === "on";
 
+    const pwd = formData.get(prefix + ".pwd") === "on";
+    if (pwd && (isSeniorCitizen || formData.get(prefix + ".pwdVerified") !== "on"))
+      throw new BookingError(label + " must have one verified discount only.");
+    const pwdIdNumber = pwd ? getRequiredString(formData, prefix + ".pwdIdNumber").toUpperCase() : null;
+    if (pwdIdNumber && (pwdIdNumber.length > 100 || guests.some(g => g.pwdIdNumber === pwdIdNumber)))
+      throw new BookingError("Check each guest’s PWD ID number. It must be unique for this stay.");
+    const reusePrimary = formData.get(prefix + ".reusePrimary") === "yes";
+    const reuseSenior = isSeniorCitizen && formData.get(prefix + ".reuseSenior") === "yes";
+    const profile = saved.get(index);
     guests.push({
       firstName: getRequiredString(
         formData,
@@ -150,30 +213,25 @@ function parseGuests(formData: FormData, guestCount: number): ParsedGuest[] {
           `${prefix}.primaryIdType`,
         ),
       ),
-      primaryIdNumber: getRequiredString(
-        formData,
-        `${prefix}.primaryIdNumber`,
-      ).toUpperCase(),
-      primaryUploadSessionToken: getRequiredString(
-        formData,
-        `${prefix}.primaryUploadSessionToken`,
-      ),
+      primaryIdNumber: reusePrimary ? profile!.primaryIdNumber!.trim().toUpperCase()
+        : getRequiredString(formData, prefix + ".primaryIdNumber").toUpperCase(),
+      primaryIdExpiresOn: validThrough(formData, prefix + ".primaryIdExpiresOn", label + " primary ID"),
+      primaryUploadSessionToken: reusePrimary
+        ? null : getRequiredString(formData, prefix + ".primaryUploadSessionToken"),
       isSeniorCitizen,
-      seniorCitizenIdNumber: isSeniorCitizen
-        ? getRequiredString(
-            formData,
-            `${prefix}.seniorCitizenIdNumber`,
-          ).toUpperCase()
-        : null,
-      seniorUploadSessionToken: isSeniorCitizen
-        ? getRequiredString(
-            formData,
-            `${prefix}.seniorUploadSessionToken`,
-          )
-        : null,
+      pwdIdNumber,
+      pwdExpiresOn: pwd ? validThrough(formData, prefix + ".pwdExpiresOn", label + " PWD ID") : null,
+      seniorCitizenIdNumber: !isSeniorCitizen ? null : reuseSenior
+        ? profile!.seniorCitizenIdNumber!.trim().toUpperCase()
+        : getRequiredString(formData, prefix + ".seniorCitizenIdNumber").toUpperCase(),
+      seniorCitizenIdExpiresOn: isSeniorCitizen
+        ? validThrough(formData, prefix + ".seniorCitizenIdExpiresOn", label + " Senior Citizen ID") : null,
+      seniorUploadSessionToken: isSeniorCitizen && !reuseSenior
+        ? getRequiredString(formData, prefix + ".seniorUploadSessionToken") : null,
     });
 
     if (
+      guests[index].seniorUploadSessionToken &&
       guests[index].seniorUploadSessionToken ===
       guests[index].primaryUploadSessionToken
     ) {
@@ -184,6 +242,7 @@ function parseGuests(formData: FormData, guestCount: number): ParsedGuest[] {
   }
 
   const identityKeys = new Set<string>();
+  const seniorIds = new Set<string>();
   const uploadTokens = new Set<string>();
 
   for (const [index, guest] of guests.entries()) {
@@ -197,6 +256,11 @@ function parseGuests(formData: FormData, guestCount: number): ParsedGuest[] {
     }
 
     identityKeys.add(identityKey);
+    if (guest.seniorCitizenIdNumber) {
+      if (seniorIds.has(guest.seniorCitizenIdNumber))
+        throw new CheckInActionError("Each senior discount requires a different verified ID.");
+      seniorIds.add(guest.seniorCitizenIdNumber);
+    }
 
     const tokens = [
       guest.primaryUploadSessionToken,
@@ -206,6 +270,7 @@ function parseGuests(formData: FormData, guestCount: number): ParsedGuest[] {
     ];
 
     for (const token of tokens) {
+      if (!token) continue;
       if (uploadTokens.has(token)) {
         throw new CheckInActionError(
           "Each ID document must use its own QR upload session.",
@@ -219,79 +284,19 @@ function parseGuests(formData: FormData, guestCount: number): ParsedGuest[] {
   return guests;
 }
 
-function getRetentionMonths(): number {
-  const configuredValue =
-    process.env.ID_IMAGE_RETENTION_MONTHS ?? "12";
-
-  const retentionMonths = Number(configuredValue);
-
-  if (
-    !Number.isInteger(retentionMonths) ||
-    retentionMonths < 1 ||
-    retentionMonths > 120
-  ) {
-    throw new CheckInActionError(
-      "ID_IMAGE_RETENTION_MONTHS must be an integer between 1 and 120.",
-    );
-  }
-
-  return retentionMonths;
-}
-
-function addMonths(date: Date, months: number): Date {
-  const result = new Date(date);
-  result.setUTCMonth(result.getUTCMonth() + months);
-
-  return result;
-}
-
-function laterDate(firstDate: Date | null, secondDate: Date): Date {
-  if (!firstDate) {
-    return secondDate;
-  }
-
-  return firstDate > secondDate ? firstDate : secondDate;
-}
-
-async function getDevelopmentUserId(): Promise<string> {
-  const email = process.env.PMS_DEV_USER_EMAIL?.trim();
-
-  if (!email) {
-    throw new CheckInActionError(
-      "PMS_DEV_USER_EMAIL is missing from .env.local.",
-    );
-  }
-
-  const user = await prisma.user.findUnique({
-    where: {
-      email,
-    },
-    select: {
-      id: true,
-    },
-  });
-
-  if (!user) {
-    throw new CheckInActionError(
-      `No User exists with the email ${email}.`,
-    );
-  }
-
-  return user.id;
-}
-
 async function getCompleteUploadSession(
   transaction: Prisma.TransactionClient,
+  ownerId: string,
   token: string,
   label: string,
 ): Promise<CompleteUploadSession> {
   const session =
     await transaction.idUploadSession.findUnique({
       where: {
-        token,
+        token, ownerId,
       },
       select: {
-        token: true,
+        createdAt: true,
         idFrontFileKey: true,
         idBackFileKey: true,
         expiresAt: true,
@@ -304,7 +309,7 @@ async function getCompleteUploadSession(
     );
   }
 
-  if (session.expiresAt < new Date()) {
+  if (session.expiresAt <= new Date()) {
     throw new CheckInActionError(
       `${label} upload session expired. Generate a new QR code.`,
     );
@@ -317,7 +322,7 @@ async function getCompleteUploadSession(
   }
 
   return {
-    token: session.token,
+    retainUntil: retentionDeadline(session.createdAt),
     idFrontFileKey: session.idFrontFileKey,
     idBackFileKey: session.idBackFileKey,
   };
@@ -330,6 +335,7 @@ export async function createCheckInAction(
   let createdCheckInId = "";
 
   try {
+    await bookingActor();
     const roomId = getRequiredString(formData, "roomId");
 
     const checkInDate = parseDateOnly(
@@ -356,9 +362,9 @@ export async function createCheckInAction(
       "Number of guests",
     );
 
-    const guests = parseGuests(formData, guestCount);
-    const actorUserId = await getDevelopmentUserId();
-    const retentionMonths = getRetentionMonths();
+    const saved = await prepareSavedIds(formData, guestCount);
+    const guests = parseGuests(formData, guestCount, saved);
+    const reservationId = getOptionalString(formData, "reservationId");
 
     const totalNights = Math.ceil(
       (checkOutDate.getTime() -
@@ -367,32 +373,33 @@ export async function createCheckInAction(
     );
 
     const verifiedAt = new Date();
-    const idImagesRetainUntil = addMonths(
-      checkOutDate,
-      retentionMonths,
-    );
 
-    createdCheckInId = await prisma.$transaction(
+    createdCheckInId = await inventoryTransaction(
       async (transaction) => {
-        /*
-         * Lock this room row so two receptionists cannot sell the same
-         * private room or the same final dorm beds concurrently.
-         */
-        const lockedRows =
-          await transaction.$queryRaw<
-            Array<{ id: string }>
-          >`
-            SELECT "id"
-            FROM "Room"
-            WHERE "id" = ${roomId}
-            FOR UPDATE
-          `;
-
-        if (lockedRows.length !== 1) {
-          throw new CheckInActionError(
-            "The selected room was not found.",
-          );
+        const actorUserId = await bookingActor(transaction);
+        await lockRooms(transaction, [roomId]);
+        const booking = reservationId ? await lockBooking(transaction, reservationId) : undefined;
+        if (booking) {
+          if (booking.status === "CONVERTED") {
+            const active = await transaction.checkIn.findFirst({
+              where: { reservationId: booking.id, status: { not: "CANCELLED" } },
+              select: { id: true },
+            });
+            if (active) return active.id;
+          }
+          checkVersion(booking, Number(formData.get("reservationVersion")));
+          if (booking.roomId !== roomId || +booking.arrival !== +checkInDate ||
+              +booking.departure !== +checkOutDate || booking.guestCount !== guests.length ||
+              booking.leadFirstName !== guests[0].firstName || booking.leadLastName !== guests[0].lastName)
+            throw new CheckInActionError("The stay must match the reservation. Reload or amend it first.");
         }
+        if (+checkInDate !== +today())
+          throw new CheckInActionError("Check in for today only. Use Reservations for future arrivals.");
+        const [offer] = await availableOffers(transaction, {
+          arrival: checkInDate, departure: checkOutDate, guestCount,
+        }, booking, roomId);
+        if (!offer)
+          throw new CheckInActionError("Insufficient availability for the entire stay. Please change rooms or dates.");
 
         const room = await transaction.room.findUnique({
           where: {
@@ -403,6 +410,8 @@ export async function createCheckInAction(
             type: true,
             status: true,
             baseRatePerNight: true,
+            cleaningTasks: openTasks,
+            checkIns: activeBeds,
             capacityAdults: true,
             capacityChildren: true,
           },
@@ -424,22 +433,8 @@ export async function createCheckInAction(
           );
         }
 
-        const occupancy =
-          await transaction.checkIn.aggregate({
-            where: {
-              roomId,
-              status: {
-                in: ACTIVE_CHECK_IN_STATUSES,
-              },
-            },
-            _sum: {
-              totalGuests: true,
-            },
-          });
-
-        const occupiedGuests =
-          occupancy._sum.totalGuests ?? 0;
-
+        const occupiedGuests = room.checkIns.reduce((n, s) => n + s.totalGuests, 0);
+        const beds = guests.map((_, i) => Number(formData.get("guests." + i + ".bedNumber")));
         if (room.type === RoomType.DORM) {
           if (
             room.status !== RoomStatus.AVAILABLE &&
@@ -450,9 +445,8 @@ export async function createCheckInAction(
             );
           }
 
-          const remainingBeds =
-            totalCapacity - occupiedGuests;
-
+          const ready = bedInventory(room).ready;
+          const remainingBeds = ready.length;
           if (guests.length > remainingBeds) {
             throw new CheckInActionError(
               `This dorm has only ${remainingBeds} bed${
@@ -460,10 +454,11 @@ export async function createCheckInAction(
               } remaining.`,
             );
           }
+          validateBeds(ready, beds);
         } else {
           if (
             room.status !== RoomStatus.AVAILABLE ||
-            occupiedGuests > 0
+            occupiedGuests > 0 || room.cleaningTasks.length > 0
           ) {
             throw new CheckInActionError(
               "The selected room is no longer available.",
@@ -476,6 +471,7 @@ export async function createCheckInAction(
           [];
 
         const consumedTokens: string[] = [];
+        const linkedProfiles = new Set<string>();
         let seniorGuestCount = 0;
 
         for (const [index, guest] of guests.entries()) {
@@ -484,240 +480,97 @@ export async function createCheckInAction(
               ? "the primary guest ID"
               : `guest ${index + 1}'s ID`;
 
-          const primaryUpload =
-            await getCompleteUploadSession(
-              transaction,
-              guest.primaryUploadSessionToken,
-              guestLabel,
-            );
-
-          const seniorUpload =
-            guest.isSeniorCitizen &&
-            guest.seniorUploadSessionToken
-              ? await getCompleteUploadSession(
-                  transaction,
-                  guest.seniorUploadSessionToken,
-                  `guest ${index + 1}'s Senior Citizen ID`,
-                )
-              : null;
-
-          consumedTokens.push(primaryUpload.token);
-
-          if (seniorUpload) {
-            consumedTokens.push(seniorUpload.token);
-            seniorGuestCount += 1;
+          const prefix = "guests." + index;
+          const choice = getOptionalString(formData, prefix + ".profile");
+          if (choice && choice !== "new") {
+            if (linkedProfiles.has(choice))
+              throw new BookingError("One guest profile cannot be used twice in the same stay.");
+            linkedProfiles.add(choice);
           }
-
-          const existingGuest =
-            await transaction.guest.findFirst({
-              where: {
-                primaryIdType:
-                  guest.primaryIdType,
-                primaryIdNumber:
-                  guest.primaryIdNumber,
-              },
-              orderBy: {
-                createdAt: "asc",
-              },
-              select: {
-                id: true,
-                idImagesRetainUntil: true,
-              },
-            });
-
-          const guestRetentionDate = laterDate(
-            existingGuest?.idImagesRetainUntil ??
-              null,
-            idImagesRetainUntil,
+          const existingGuest = await resolveGuest(
+            transaction, guest, choice,
+            getOptionalString(formData, prefix + ".version"),
+            formData.get(prefix + ".replaceDocument") === "yes",
+            "Guest " + (index + 1),
           );
 
-          let guestId: string;
+          const stored = saved.get(index);
+          if (stored && !existingGuest) throw new BookingError("A confirmed guest is required for saved IDs.");
+          const primaryUpload = guest.primaryUploadSessionToken
+            ? await getCompleteUploadSession(transaction, actorUserId, guest.primaryUploadSessionToken, guestLabel)
+            : savedPair(stored!, "primary", guest.primaryIdNumber, guest.primaryIdExpiresOn, guestLabel);
+          const seniorUpload = !guest.isSeniorCitizen ? null : guest.seniorUploadSessionToken
+            ? await getCompleteUploadSession(transaction, actorUserId, guest.seniorUploadSessionToken, guestLabel + " (senior)")
+            : savedPair(stored!, "senior", guest.seniorCitizenIdNumber!, guest.seniorCitizenIdExpiresOn!, guestLabel + " (senior)");
 
-          if (existingGuest) {
-            const updateData:
-              Prisma.GuestUpdateInput = {
-              firstName: guest.firstName,
-              lastName: guest.lastName,
-              nationality: guest.nationality,
+          if (guest.primaryUploadSessionToken) consumedTokens.push(guest.primaryUploadSessionToken);
+          if (guest.seniorUploadSessionToken) consumedTokens.push(guest.seniorUploadSessionToken);
+          if (seniorUpload) seniorGuestCount++;
 
-              primaryIdType:
-                guest.primaryIdType,
-              primaryIdNumber:
-                guest.primaryIdNumber,
-              primaryIdFrontFileKey:
-                primaryUpload.idFrontFileKey,
-              primaryIdBackFileKey:
-                primaryUpload.idBackFileKey,
-
-              idImagesRetainUntil:
-                guestRetentionDate,
-              idImagesDeletedAt: null,
-
-              ...(guest.phoneNumber
-                ? {
-                    phoneNumber:
-                      guest.phoneNumber,
-                  }
-                : {}),
-
-              ...(guest.email
-                ? {
-                    email: guest.email,
-                  }
-                : {}),
-
-              ...(guest.isSeniorCitizen &&
-              seniorUpload
-                ? {
-                    isSeniorCitizen: true,
-                    seniorCitizenIdNumber:
-                      guest.seniorCitizenIdNumber,
-                    seniorCitizenIdFrontFileKey:
-                      seniorUpload.idFrontFileKey,
-                    seniorCitizenIdBackFileKey:
-                      seniorUpload.idBackFileKey,
-                    seniorCitizenVerifiedAt:
-                      verifiedAt,
-                  }
-                : {}),
-            };
-
-            const updatedGuest =
-              await transaction.guest.update({
-                where: {
-                  id: existingGuest.id,
-                },
-                data: updateData,
-                select: {
-                  id: true,
-                },
-              });
-
-            guestId = updatedGuest.id;
-          } else {
-            const createdGuest =
-              await transaction.guest.create({
-                data: {
-                  firstName: guest.firstName,
-                  lastName: guest.lastName,
-                  phoneNumber:
-                    guest.phoneNumber,
-                  email: guest.email,
-                  nationality:
-                    guest.nationality,
-
-                  primaryIdType:
-                    guest.primaryIdType,
-                  primaryIdNumber:
-                    guest.primaryIdNumber,
-                  primaryIdFrontFileKey:
-                    primaryUpload.idFrontFileKey,
-                  primaryIdBackFileKey:
-                    primaryUpload.idBackFileKey,
-
-                  isSeniorCitizen:
-                    guest.isSeniorCitizen,
-                  seniorCitizenIdNumber:
-                    guest.seniorCitizenIdNumber,
-                  seniorCitizenIdFrontFileKey:
-                    seniorUpload?.idFrontFileKey ??
-                    null,
-                  seniorCitizenIdBackFileKey:
-                    seniorUpload?.idBackFileKey ??
-                    null,
-                  seniorCitizenVerifiedAt:
-                    guest.isSeniorCitizen
-                      ? verifiedAt
-                      : null,
-
-                  idImagesRetainUntil,
-                  idImagesDeletedAt: null,
-                },
-                select: {
-                  id: true,
-                },
-              });
-
-            guestId = createdGuest.id;
-          }
+          const primaryFields = {
+            primaryIdType: guest.primaryIdType,
+            primaryIdNumber: guest.primaryIdNumber,
+            primaryIdExpiresOn: guest.primaryIdExpiresOn,
+            primaryIdFrontFileKey: primaryUpload.idFrontFileKey,
+            primaryIdBackFileKey: primaryUpload.idBackFileKey,
+            idImagesRetainUntil: primaryUpload.retainUntil,
+            idImagesDeletedAt: null,
+          };
+          const seniorFields = seniorUpload ? {
+            seniorCitizenIdNumber: guest.seniorCitizenIdNumber,
+            seniorCitizenIdExpiresOn: guest.seniorCitizenIdExpiresOn,
+            seniorCitizenIdFrontFileKey: seniorUpload.idFrontFileKey,
+            seniorCitizenIdBackFileKey: seniorUpload.idBackFileKey,
+            seniorIdImagesRetainUntil: seniorUpload.retainUntil,
+            seniorIdImagesDeletedAt: null,
+            seniorCitizenVerifiedAt: guest.seniorUploadSessionToken ? verifiedAt : stored!.seniorCitizenVerifiedAt,
+          } : {};
+          const guestData = {
+            firstName: guest.firstName,
+            lastName: guest.lastName,
+            nationality: guest.nationality,
+            ...(guest.phoneNumber && { phoneNumber: guest.phoneNumber }),
+            ...(guest.email && { email: guest.email }),
+            ...primaryFields,
+            ...(seniorUpload && { isSeniorCitizen: true, ...seniorFields }),
+          };
+          const profile = existingGuest
+            ? await transaction.guest.update({ where: { id: existingGuest.id }, data: guestData, select: { id: true } })
+            : await transaction.guest.create({ data: guestData, select: { id: true } });
 
           checkInGuestData.push({
             isPrimaryGuest: index === 0,
-
-            guest: {
-              connect: {
-                id: guestId,
-              },
-            },
-
-            primaryIdType:
-              guest.primaryIdType,
-            primaryIdNumber:
-              guest.primaryIdNumber,
-            primaryIdFrontFileKey:
-              primaryUpload.idFrontFileKey,
-            primaryIdBackFileKey:
-              primaryUpload.idBackFileKey,
-
-            seniorDiscountEligible:
-              guest.isSeniorCitizen,
-            seniorCitizenIdNumber:
-              guest.seniorCitizenIdNumber,
-            seniorCitizenIdFrontFileKey:
-              seniorUpload?.idFrontFileKey ??
-              null,
-            seniorCitizenIdBackFileKey:
-              seniorUpload?.idBackFileKey ??
-              null,
-            seniorCitizenVerifiedAt:
-              guest.isSeniorCitizen
-                ? verifiedAt
-                : null,
-
-            idImagesRetainUntil,
-            idImagesDeletedAt: null,
+            bedNumber: room.type === RoomType.DORM ? beds[index] : null,
+            guest: { connect: { id: profile.id } },
+            seniorDiscountEligible: guest.isSeniorCitizen,
+            ...(guest.pwdIdNumber && {
+              pwdIdNumber: guest.pwdIdNumber, pwdExpiresOn: guest.pwdExpiresOn, pwdVerifiedAt: verifiedAt,
+            }),
+            ...primaryFields,
+            ...seniorFields,
           });
         }
 
         const roomRatePerNight =
-          room.baseRatePerNight;
+          booking?.nightlyRate ?? room.baseRatePerNight;
 
-        /*
-         * Assumption:
-         * - Private room rates are per room/night.
-         * - Dorm rates are per guest (bed)/night.
-         */
-        const billableUnits =
-          room.type === RoomType.DORM
-            ? guests.length
-            : 1;
-
-        const subtotalAmount =
-          roomRatePerNight
-            .mul(totalNights)
-            .mul(billableUnits)
-            .toDecimalPlaces(2);
-
-        const seniorDiscountRate =
-          new Prisma.Decimal("0.20");
-
-        const seniorDiscountAmount =
-          seniorGuestCount > 0
-            ? subtotalAmount
-                .mul(seniorDiscountRate)
-                .mul(seniorGuestCount)
-                .div(guests.length)
-                .toDecimalPlaces(2)
-            : new Prisma.Decimal(0);
-
-        const finalAmount = subtotalAmount
-          .minus(seniorDiscountAmount)
-          .toDecimalPlaces(2);
+        const dorm = room.type === RoomType.DORM;
+        const walkIn = formData.get("walkInDiscount") === "on";
+        if (booking && walkIn) throw new BookingError("Walk-in discounts cannot be applied to reservations.");
+        const line = priceCharge({
+          rate: roomRatePerNight.toFixed(2), quantity: totalNights * (dorm ? guests.length : 1),
+          taxMode: "INCLUSIVE", guests: guests.length, seniors: seniorGuestCount,
+          pwd: guests.filter(g => g.pwdIdNumber).length, walkIn,
+        });
+        if (line.amount === "0.00") throw new BookingError("Set a positive room rate before checking in.");
+        if (formData.has("quotedAmount") && formData.get("quotedAmount") !== line.amount)
+          throw new BookingError("The quote changed. Reload and review the current rate before continuing.");
 
         const checkIn =
           await transaction.checkIn.create({
             data: {
               roomId,
+              reservationId,
               status:
                 CheckInStatus.PENDING_PAYMENT,
               roomRatePerNight,
@@ -731,10 +584,14 @@ export async function createCheckInAction(
               totalGuests: guests.length,
               seniorGuestCount,
 
-              seniorDiscountRate,
-              seniorDiscountAmount,
-              subtotalAmount,
-              finalAmount,
+              seniorDiscountRate: new Prisma.Decimal("0.20"),
+              seniorDiscountAmount: new Prisma.Decimal(line.seniorDiscount),
+              subtotalAmount: new Prisma.Decimal(line.gross),
+              finalAmount: new Prisma.Decimal(line.amount),
+              folioLines: { create: {
+                ...line, kind: "ROOM", description: dorm ? "Dorm bed nights" : "Room nights",
+                startsOn: checkInDate, endsOn: checkOutDate, postedById: actorUserId,
+              } },
 
               createdById: actorUserId,
 
@@ -765,28 +622,21 @@ export async function createCheckInAction(
           },
         });
 
-        await transaction.idUploadSession.deleteMany(
-          {
-            where: {
-              token: {
-                in: consumedTokens,
-              },
-            },
-          },
-        );
+        if (consumedTokens.length > 0) {
+          await transaction.idUploadSession.deleteMany({ where: { token: { in: consumedTokens } } });
+        }
 
+        if (booking) {
+          await changeBooking(transaction, booking, actorUserId, "CONVERTED", "Check-in awaiting payment");
+        }
+        await logEvent(transaction, actorUserId, "CHECK_IN_STARTED", checkIn.id);
+        await logEvent(transaction, actorUserId, "FOLIO_OPENED", checkIn.id,
+          "Room charge PHP " + line.amount + " · " + (booking ? "Reservation" : walkIn ? "Discounted walk-in" : "Walk-in"));
         return checkIn.id;
-      },
-      {
-        isolationLevel:
-          Prisma.TransactionIsolationLevel
-            .Serializable,
-        maxWait: 5_000,
-        timeout: 20_000,
       },
     );
   } catch (error: unknown) {
-    if (error instanceof CheckInActionError) {
+    if (error instanceof CheckInActionError || error instanceof BookingError) {
       return {
         error: error.message,
       };
@@ -814,7 +664,11 @@ export async function createCheckInAction(
     };
   }
 
+  revalidatePath("/");
+  revalidatePath("/reservations", "layout");
+  revalidatePath("/guests", "layout");
   revalidatePath("/rooms");
+  revalidatePath("/housekeeping");
   revalidatePath("/check-ins");
 
   redirect(

@@ -10,6 +10,24 @@ import {
 import type {
   InputHTMLAttributes,
 } from "react";
+import type { SavedId, Side } from "@/lib/id-documents";
+import { dateOnly, iso, nights, today as propertyToday } from "@/lib/reservations/calendar";
+import { priceCharge } from "@/lib/billing";
+import { BillBreakdown } from "./bill-breakdown";
+import { identityKey } from "@/lib/guests";
+import {
+  createEmptyGuest, createEmptyUpload, updateGuestDetails, updateUpload,
+  type GuestFormState, type UploadState,
+} from "./guest-state";
+import { IdViewer, UploadPreview } from "./id-viewer";
+import { RoomPicker } from "./room-picker";
+import { StayDates } from "./stay-dates";
+import { readUploadStatus } from "@/lib/upload-status";
+import { BedPicker } from "./bed-picker";
+import { GuestMatch, type GuestChoice } from "./guest-match";
+import { searchRooms } from "@/app/reservations/actions";
+import Link from "@/components/layout/link";
+import { SubmitButton } from "@/components/ui/submit-button";
 import { QRCodeSVG } from "qrcode.react";
 
 import {
@@ -30,32 +48,19 @@ import { Label } from "@/components/ui/label";
 type NewCheckInFormProps = {
   availableRooms: AvailableRoom[];
   initialRoomId?: string;
-};
-
-type UploadState = {
-  token: string;
-  isCreating: boolean;
-  frontFileKey: string;
-  backFileKey: string;
-};
-
-type GuestFormState = {
-  clientId: string;
-  firstName: string;
-  lastName: string;
-  phone: string;
-  email: string;
-  nationality: string;
-  primaryIdType: string;
-  primaryIdNumber: string;
-  isSeniorCitizen: boolean;
-  seniorCitizenIdNumber: string;
-  primaryUpload: UploadState;
-  seniorUpload: UploadState;
+  today: string;
+  canMatchGuests: boolean;
+  suggestedGuest?: { id: string; firstName: string; lastName: string; primaryIdType: string | null } | null;
+  booking?: {
+    id: string; version: number; code: string; departure: string; guestCount: number;
+    firstName: string; lastName: string; phone: string; email: string;
+  };
 };
 
 type IdUploadQrSectionProps = {
+  documentKind: Side;
   title: string;
+  now: number;
   description: string;
   upload: UploadState;
   onPatch: (patch: Partial<UploadState>) => void;
@@ -65,47 +70,52 @@ const initialActionState: CreateCheckInState = {
   error: null,
 };
 
-function createEmptyUpload(): UploadState {
-  return {
-    token: "",
-    isCreating: false,
-    frontFileKey: "",
-    backFileKey: "",
-  };
+function uploadProblem(upload: UploadState, now: number) {
+  if (upload.problem) return upload.problem;
+  return upload.token && now >= upload.deadline ? "expired" : null;
 }
 
-function createEmptyGuest(
-  clientId: string,
-): GuestFormState {
-  return {
-    clientId,
-    firstName: "",
-    lastName: "",
-    phone: "",
-    email: "",
-    nationality: "",
-    primaryIdType: "",
-    primaryIdNumber: "",
-    isSeniorCitizen: false,
-    seniorCitizenIdNumber: "",
-    primaryUpload: createEmptyUpload(),
-    seniorUpload: createEmptyUpload(),
-  };
+function storedId(guest: GuestFormState, side: Side, now: number, day: string) {
+  const saved = guest.choice?.[side];
+  if (!saved || saved.reason || !saved.expiresOn || saved.expiresOn < day || saved.deadline <= now) return null;
+  const enteredExpiry = side === "primary" ? guest.primaryIdExpiresOn : guest.seniorCitizenIdExpiresOn;
+  if (enteredExpiry && enteredExpiry !== saved.expiresOn) return null;
+  const upload = side === "primary" ? guest.primaryUpload : guest.seniorUpload;
+  if (upload.isCreating || upload.token) return null;
+  if (side === "primary" ? guest.freshPrimary : guest.freshSenior || guest.seniorCitizenIdNumber) return null;
+  return saved;
 }
 
-function isUploadReady(
-  upload: UploadState,
-): boolean {
+function requiredDocuments(guests: GuestFormState[], now: number, day: string) {
+  return guests.flatMap((guest, index) => {
+    const label = "Guest " + (index + 1);
+    const documents = [];
+    if (!storedId(guest, "primary", now, day))
+      documents.push({ label: label + " primary ID", upload: guest.primaryUpload });
+    if (guest.isSeniorCitizen && !storedId(guest, "senior", now, day))
+      documents.push({ label: label + " Senior Citizen ID", upload: guest.seniorUpload });
+    return documents;
+  });
+}
+
+function isUploadReady(upload: UploadState, now: number) {
   return Boolean(
     upload.token &&
-      upload.frontFileKey &&
-      upload.backFileKey,
+      !upload.isCreating &&
+      !upload.needsReview &&
+      !uploadProblem(upload, now) &&
+      upload.frontVersion &&
+      upload.backVersion,
   );
 }
 
 export function NewCheckInForm({
   availableRooms,
   initialRoomId,
+  today,
+  canMatchGuests,
+  suggestedGuest,
+  booking,
 }: NewCheckInFormProps) {
   const initialSelectedRoomId =
     initialRoomId &&
@@ -118,7 +128,6 @@ export function NewCheckInForm({
   const [
     actionState,
     formAction,
-    isSubmitting,
   ] = useActionState(
     createCheckInAction,
     initialActionState,
@@ -129,13 +138,65 @@ export function NewCheckInForm({
 
   const [guests, setGuests] = useState<
     GuestFormState[]
-  >([createEmptyGuest("guest-1")]);
+  >(() => Array.from({ length: booking?.guestCount ?? 1 }, (_, index) => {
+    const guest = createEmptyGuest("guest-" + (index + 1));
+    if (!index && suggestedGuest) {
+      return { ...guest, lastProfileId: suggestedGuest.id, firstName: suggestedGuest.firstName, lastName: suggestedGuest.lastName,
+        primaryIdType: suggestedGuest.primaryIdType ?? "" };
+    }
+    if (index || !booking) return guest;
+    const { firstName, lastName, phone, email } = booking;
+    return { ...guest, firstName, lastName, phone, email };
+  }));
 
-  const nextGuestSequence = useRef(2);
+  const nextGuestSequence = useRef((booking?.guestCount ?? 1) + 1);
 
-  const selectedRoom = availableRooms.find(
+  const [departure, setDeparture] = useState(booking?.departure ?? "");
+  const [walkIn, setWalkIn] = useState(false);
+  const [capacity, setCapacity] = useState<{ key: string; remaining: Record<string, number>; error?: string }>();
+  const count = guests.length;
+  const searchKey = canMatchGuests && !booking && departure ? departure + "/" + count : "";
+  useEffect(() => {
+    if (!searchKey) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const { offers, error } = await searchRooms(today, departure, count);
+        if (!cancelled) setCapacity({
+          key: searchKey, remaining: Object.fromEntries(offers.map(o => [o.id, o.remaining])), error,
+        });
+      } catch {
+        if (!cancelled) setCapacity({ key: searchKey, remaining: {}, error: "Could not check dates. Change the departure to retry." });
+      }
+    }, 250);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [searchKey, departure, count, today]);
+
+  const checking = !!searchKey && capacity?.key !== searchKey;
+  const options = !searchKey ? availableRooms.filter(room => room.remainingCapacity >= count) :
+    availableRooms.flatMap(room => {
+      const beds = capacity?.remaining[room.id];
+      if (checking || !beds || Math.min(room.remainingCapacity, beds) < count) return [];
+      return [{ ...room, remainingCapacity: Math.min(room.remainingCapacity, beds) }];
+    });
+  const selectedRoom = options.find(
     (room) => room.id === selectedRoomId,
   );
+  const seniors = guests.filter(g => g.isSeniorCitizen).length;
+  const pwd = guests.filter(g => g.pwd).length;
+  const quote = useMemo(() => {
+    if (!selectedRoom || !departure) return null;
+    try {
+      return priceCharge({
+        rate: selectedRoom.baseRatePerNight, taxMode: "INCLUSIVE",
+        quantity: nights(dateOnly(today), dateOnly(departure)) * (selectedRoom.type === "DORM" ? count : 1),
+        guests: count, seniors, pwd, walkIn,
+      });
+    } catch { return null; }
+  }, [selectedRoom, departure, today, seniors, pwd, count, walkIn]);
+  // Preserve the chosen dorm beds through a date recheck. Submission still
+  // requires an offer covering every night.
+  const bedRoom = checking ? availableRooms.find(room => room.id === selectedRoomId) : selectedRoom;
 
   const largestAvailableCapacity =
     useMemo(() => {
@@ -151,21 +212,32 @@ export function NewCheckInForm({
     selectedRoom?.remainingCapacity ??
     largestAvailableCapacity;
 
-  const documentsReady = guests.every(
-    (guest) => {
-      if (!isUploadReady(guest.primaryUpload)) {
-        return false;
-      }
+  const [now, setNow] = useState(Date.now);
+  const currentDay = iso(propertyToday(new Date(now)));
+  const documents = requiredDocuments(guests, now, currentDay);
+  const hasActiveSession = guests.some(g =>
+    storedId(g, "primary", now, currentDay) || (g.isSeniorCitizen && storedId(g, "senior", now, currentDay))
+  ) || documents.some(
+    ({ upload }) => upload.token && !uploadProblem(upload, now),
+  );
 
-      if (
-        guest.isSeniorCitizen &&
-        !isUploadReady(guest.seniorUpload)
-      ) {
-        return false;
-      }
+  useEffect(() => {
+    if (!hasActiveSession) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    window.addEventListener("focus", tick);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+    };
+  }, [hasActiveSession]);
 
-      return true;
-    },
+  const documentsReady = documents.every(({ upload }) =>
+    isUploadReady(upload, now),
+  );
+  const invalidDocuments = documents.filter(({ upload }) =>
+    uploadProblem(upload, now),
   );
 
   function updateGuest(
@@ -173,42 +245,24 @@ export function NewCheckInForm({
     patch: Partial<GuestFormState>,
   ) {
     setGuests((currentGuests) =>
-      currentGuests.map((guest) =>
-        guest.clientId === clientId
-          ? {
-              ...guest,
-              ...patch,
-            }
-          : guest,
-      ),
+      currentGuests.map((guest) => {
+        if (guest.clientId !== clientId) return guest;
+        return updateGuestDetails(guest, patch);
+      }),
     );
   }
 
   function patchGuestUpload(
     clientId: string,
-    uploadType: "primary" | "senior",
+    uploadType: Side,
+    expected: UploadState,
     patch: Partial<UploadState>,
   ) {
-    setGuests((currentGuests) =>
-      currentGuests.map((guest) => {
-        if (guest.clientId !== clientId) {
-          return guest;
-        }
-
-        const fieldName =
-          uploadType === "primary"
-            ? "primaryUpload"
-            : "seniorUpload";
-
-        return {
-          ...guest,
-          [fieldName]: {
-            ...guest[fieldName],
-            ...patch,
-          },
-        };
-      }),
-    );
+    if (patch.deadline) setNow(Date.now());
+    const field = uploadType === "primary" ? "primaryUpload" : "seniorUpload";
+    setGuests(current => current.map(guest =>
+      guest.clientId === clientId ? updateUpload(guest, field, expected, patch) : guest,
+    ));
   }
 
   function changeGuestCount(
@@ -256,27 +310,26 @@ export function NewCheckInForm({
     });
   }
 
-  function selectRoom(room: AvailableRoom) {
-    if (
-      guests.length > room.remainingCapacity
-    ) {
-      alert(
-        `Room ${room.roomNumber} can currently accept only ${room.remainingCapacity} guest${
-          room.remainingCapacity === 1
-            ? ""
-            : "s"
-        }. Reduce the guest count first.`,
-      );
-
-      return;
-    }
-
-    setSelectedRoomId(room.id);
-  }
 
   return (
     <form
       action={formAction}
+      onSubmit={(event) => {
+        const review = event.currentTarget.querySelector<HTMLElement>("[data-guest-review]");
+        if (review) {
+          event.preventDefault();
+          review.focus();
+          review.scrollIntoView({ block: "center" });
+          return;
+        }
+        // The browser may have throttled the countdown in a background tab.
+        const submittedAt = Date.now();
+        const required = requiredDocuments(guests, submittedAt, iso(propertyToday(new Date(submittedAt))));
+        if (!quote || !selectedRoom || !required.every(({ upload }) => isUploadReady(upload, submittedAt))) {
+          event.preventDefault();
+          setNow(submittedAt);
+        }
+      }}
       className="space-y-6"
     >
       <input
@@ -293,7 +346,7 @@ export function NewCheckInForm({
 
       <div>
         <h1 className="text-3xl font-bold">
-          New Check-In
+          {booking ? "Check in " + booking.code : "Check-in"}
         </h1>
 
         <p className="text-muted-foreground">
@@ -301,6 +354,15 @@ export function NewCheckInForm({
           dorm beds, then continue to payment.
         </p>
       </div>
+
+      {booking && (
+        <div className="rounded-lg border border-primary bg-accent p-3 text-sm">
+          <input type="hidden" name="reservationId" value={booking.id} />
+          <input type="hidden" name="reservationVersion" value={booking.version} />
+          Using the booked rate. To change the lead guest, room, dates or party size,{" "}
+          <Link className="text-primary underline" href={"/reservations/" + booking.id}>amend the reservation</Link>.
+        </div>
+      )}
 
       {actionState.error && (
         <div
@@ -322,21 +384,7 @@ export function NewCheckInForm({
             </CardHeader>
 
             <CardContent className="grid gap-4 md:grid-cols-2">
-              <Field
-                id="checkInDate"
-                name="checkInDate"
-                label="Check-in date"
-                type="date"
-                required
-              />
-
-              <Field
-                id="expectedCheckOutDate"
-                name="expectedCheckOutDate"
-                label="Expected check-out date"
-                type="date"
-                required
-              />
+              <StayDates today={today} departure={departure} locked={!!booking} onChange={setDeparture} />
 
               <div className="space-y-2">
                 <Label htmlFor="guestCountDisplay">
@@ -345,6 +393,7 @@ export function NewCheckInForm({
 
                 <Input
                   id="guestCountDisplay"
+                  readOnly={!!booking}
                   type="number"
                   min={1}
                   max={maximumGuestCount}
@@ -359,9 +408,8 @@ export function NewCheckInForm({
                 />
 
                 <p className="text-xs text-muted-foreground">
-                  Maximum for the selected room:
-                  {" "}
-                  {maximumGuestCount}
+                  {selectedRoom ? "Room " + selectedRoom.roomNumber + " fits up to " : "Up to "}
+                  {maximumGuestCount} {maximumGuestCount === 1 ? "guest" : "guests"}
                 </p>
               </div>
             </CardContent>
@@ -370,6 +418,8 @@ export function NewCheckInForm({
           {guests.map((guest, index) => {
             const prefix = `guests.${index}`;
             const isPrimaryGuest = index === 0;
+            const primary = storedId(guest, "primary", now, currentDay);
+            const senior = storedId(guest, "senior", now, currentDay);
 
             return (
               <Card key={guest.clientId}>
@@ -383,26 +433,11 @@ export function NewCheckInForm({
                 </CardHeader>
 
                 <CardContent className="grid gap-4 md:grid-cols-2">
-                  <input
-                    type="hidden"
-                    name={`${prefix}.primaryUploadSessionToken`}
-                    value={
-                      guest.primaryUpload.token
-                    }
-                  />
-
-                  <input
-                    type="hidden"
-                    name={`${prefix}.seniorUploadSessionToken`}
-                    value={
-                      guest.seniorUpload.token
-                    }
-                  />
-
                   <Field
                     id={`${prefix}.firstName`}
                     name={`${prefix}.firstName`}
                     label="First name"
+                    readOnly={!!booking && isPrimaryGuest}
                     value={guest.firstName}
                     onChange={(event) =>
                       updateGuest(
@@ -425,6 +460,7 @@ export function NewCheckInForm({
                     id={`${prefix}.lastName`}
                     name={`${prefix}.lastName`}
                     label="Last name"
+                    readOnly={!!booking && isPrimaryGuest}
                     value={guest.lastName}
                     onChange={(event) =>
                       updateGuest(
@@ -501,59 +537,56 @@ export function NewCheckInForm({
                     required
                   />
 
-                  <IdTypeField
-                    id={`${prefix}.primaryIdType`}
-                    name={`${prefix}.primaryIdType`}
-                    value={guest.primaryIdType}
-                    onChange={(value) =>
-                      updateGuest(
-                        guest.clientId,
-                        {
-                          primaryIdType: value,
-                        },
-                      )
-                    }
-                  />
+                  {primary ? (
+                    <RetainedId side="primary" saved={primary} prefix={prefix} choice={guest.choice}
+                      onReplace={() => updateGuest(guest.clientId, { freshPrimary: true, primaryIdExpiresOn: "" })} />
+                  ) : (
+                    <>
+                      <IdTypeField
+                        id={prefix + ".primaryIdType"} name={prefix + ".primaryIdType"}
+                        value={guest.primaryIdType}
+                        onChange={value => updateGuest(guest.clientId, { primaryIdType: value })}
+                      />
+                      <Field id={prefix + ".primaryIdNumber"} name={prefix + ".primaryIdNumber"}
+                        label="ID number" value={guest.primaryIdNumber}
+                        onChange={e => updateGuest(guest.clientId, { primaryIdNumber: e.target.value })} required />
+                      <ExpiryField field={prefix + ".primaryIdExpiresOn"} label="ID valid through"
+                        value={guest.primaryIdExpiresOn} day={currentDay}
+                        onChange={value => updateGuest(guest.clientId, { primaryIdExpiresOn: value })} />
+                    </>
+                  )}
 
-                  <Field
-                    id={`${prefix}.primaryIdNumber`}
-                    name={`${prefix}.primaryIdNumber`}
-                    label="ID number"
-                    value={guest.primaryIdNumber}
-                    onChange={(event) =>
-                      updateGuest(
-                        guest.clientId,
-                        {
-                          primaryIdNumber:
-                            event.target.value,
-                        },
-                      )
-                    }
-                    required
-                  />
-
-                  <div className="md:col-span-2">
-                    <IdUploadQrSection
-                      title={`Upload Guest ${
-                        index + 1
-                      } ID with phone`}
-                      description="Upload the front and back of this guest's primary ID."
-                      upload={
-                        guest.primaryUpload
-                      }
-                      onPatch={(patch) =>
-                        patchGuestUpload(
-                          guest.clientId,
-                          "primary",
-                          patch,
-                        )
-                      }
+                  {canMatchGuests && (
+                    <GuestMatch
+                      key={identityKey(guest)}
+                      prefix={prefix}
+                      guest={guest}
+                      lead={isPrimaryGuest}
+                      suggestedId={isPrimaryGuest ? suggestedGuest?.id : undefined}
+                      lockedName={!!booking && isPrimaryGuest}
+                      onChange={patch => updateGuest(guest.clientId, patch)}
                     />
-                  </div>
+                  )}
+
+                  {!primary && (
+                    <div className="space-y-3 md:col-span-2">
+                      <input type="hidden" name={prefix + ".primaryUploadSessionToken"} value={guest.primaryUpload.token} />
+                      <RefreshNotice saved={guest.choice?.primary} day={currentDay} now={now} />
+                      <IdUploadQrSection
+                        documentKind="primary"
+                        now={now}
+                        title={`Upload Guest ${index + 1} ID with phone`}
+                        description="Upload the front and back of this guest's primary ID."
+                        upload={guest.primaryUpload}
+                        onPatch={patch => patchGuestUpload(guest.clientId, "primary", guest.primaryUpload, patch)}
+                      />
+                    </div>
+                  )}
 
                   <div className="flex items-center gap-2 md:col-span-2">
                     <input
                       id={`${prefix}.isSeniorCitizen`}
+                      disabled={guest.pwd}
                       name={`${prefix}.isSeniorCitizen`}
                       type="checkbox"
                       className="size-4"
@@ -580,28 +613,41 @@ export function NewCheckInForm({
                     </Label>
                   </div>
 
-                  {guest.isSeniorCitizen && (
+                  {!guest.isSeniorCitizen && <label className="flex items-center gap-2 md:col-span-2">
+                    <input className="size-4" type="checkbox" name={prefix + ".pwd"} checked={guest.pwd}
+                      onChange={e => updateGuest(guest.clientId, { pwd: e.target.checked })} />
+                    Apply the PWD discount
+                  </label>}
+                  {guest.pwd && <div className="grid gap-4 rounded-lg border p-4 md:col-span-2 md:grid-cols-2">
+                    <Field id={prefix + ".pwdIdNumber"} name={prefix + ".pwdIdNumber"} label="PWD ID number"
+                      maxLength={100} required value={guest.pwdIdNumber}
+                      onChange={e => updateGuest(guest.clientId, { pwdIdNumber: e.target.value })} />
+                    <ExpiryField field={prefix + ".pwdExpiresOn"} label="PWD ID valid through" day={currentDay}
+                      value={guest.pwdExpiresOn} onChange={value => updateGuest(guest.clientId, { pwdExpiresOn: value })} />
+                    <label className="flex items-center gap-2 md:col-span-2">
+                      <input key={identityKey(guest) + guest.pwdIdNumber + guest.pwdExpiresOn} required
+                        type="checkbox" name={prefix + ".pwdVerified"} className="size-4" />
+                      I verified this guest’s PWD ID and eligibility.
+                    </label>
+                  </div>}
+
+                  {guest.isSeniorCitizen && (senior ? (
+                    <RetainedId side="senior" saved={senior} prefix={prefix} choice={guest.choice}
+                      onReplace={() => updateGuest(guest.clientId, { freshSenior: true, seniorCitizenIdExpiresOn: "" })} />
+                  ) : (
                     <div className="space-y-4 rounded-xl border p-4 md:col-span-2">
-                      <Field
-                        id={`${prefix}.seniorCitizenIdNumber`}
-                        name={`${prefix}.seniorCitizenIdNumber`}
-                        label="Senior Citizen ID number"
-                        value={
-                          guest.seniorCitizenIdNumber
-                        }
-                        onChange={(event) =>
-                          updateGuest(
-                            guest.clientId,
-                            {
-                              seniorCitizenIdNumber:
-                                event.target.value,
-                            },
-                          )
-                        }
-                        required
-                      />
+                      <input type="hidden" name={prefix + ".seniorUploadSessionToken"} value={guest.seniorUpload.token} />
+                      <RefreshNotice saved={guest.choice?.senior} day={currentDay} now={now} />
+                      <Field id={prefix + ".seniorCitizenIdNumber"} name={prefix + ".seniorCitizenIdNumber"}
+                        label="Senior Citizen ID number" value={guest.seniorCitizenIdNumber}
+                        onChange={e => updateGuest(guest.clientId, { seniorCitizenIdNumber: e.target.value })} required />
+                      <ExpiryField field={prefix + ".seniorCitizenIdExpiresOn"} label="Senior Citizen ID valid through"
+                        value={guest.seniorCitizenIdExpiresOn} day={currentDay}
+                        onChange={value => updateGuest(guest.clientId, { seniorCitizenIdExpiresOn: value })} />
 
                       <IdUploadQrSection
+                        documentKind="senior"
+                        now={now}
                         title={`Upload Guest ${
                           index + 1
                         } Senior Citizen ID`}
@@ -613,12 +659,13 @@ export function NewCheckInForm({
                           patchGuestUpload(
                             guest.clientId,
                             "senior",
+                            guest.seniorUpload,
                             patch,
                           )
                         }
                       />
                     </div>
-                  )}
+                  ))}
                 </CardContent>
               </Card>
             );
@@ -633,162 +680,116 @@ export function NewCheckInForm({
           </CardHeader>
 
           <CardContent className="space-y-4">
-            {availableRooms.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                No rooms or dorm beds are
-                available right now.
+            {checking ? <p role="status">Checking availability…</p> : options.length === 0 ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                {(searchKey && capacity?.error) || "No rooms available for this party and stay."}
               </p>
             ) : (
-              <div className="space-y-3">
-                {availableRooms.map((room) => {
-                  const isSelected =
-                    selectedRoomId === room.id;
-
-                  return (
-                    <button
-                      key={room.id}
-                      type="button"
-                      onClick={() =>
-                        selectRoom(room)
-                      }
-                      className={`w-full rounded-lg border p-4 text-left transition hover:bg-muted ${
-                        isSelected
-                          ? "border-primary bg-muted"
-                          : ""
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-4">
-                        <div>
-                          <p className="font-semibold">
-                            Room{" "}
-                            {room.roomNumber}
-                          </p>
-
-                          <p className="text-sm">
-                            {room.type}
-                          </p>
-
-                          {room.type ===
-                          "DORM" ? (
-                            <p className="text-xs">
-                              {
-                                room.occupiedGuests
-                              }{" "}
-                              /{" "}
-                              {
-                                room.totalCapacity
-                              }{" "}
-                              beds occupied —{" "}
-                              {
-                                room.remainingCapacity
-                              }{" "}
-                              remaining
-                            </p>
-                          ) : (
-                            <p className="text-xs">
-                              Maximum{" "}
-                              {
-                                room.totalCapacity
-                              }{" "}
-                              guests
-                            </p>
-                          )}
-                        </div>
-
-                        <p className="whitespace-nowrap font-semibold">
-                          ₱
-                          {
-                            room.baseRatePerNight
-                          }
-                          {room.type ===
-                          "DORM"
-                            ? " / bed"
-                            : ""}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+              <RoomPicker rooms={options}
+                selected={selectedRoom} locked={!!booking} onSelect={room => setSelectedRoomId(room.id)} />
             )}
 
-            {selectedRoom && (
-              <div className="rounded-lg border-2 border-green-400 bg-muted p-4 text-sm">
-                <p className="font-medium">
-                  Selected room
-                </p>
-
-                <p>
-                  Room{" "}
-                  {selectedRoom.roomNumber}
-                </p>
-
-                {selectedRoom.type ===
-                "DORM" ? (
-                  <p>
-                    {
-                      selectedRoom.remainingCapacity
-                    }{" "}
-                    bed
-                    {selectedRoom.remainingCapacity ===
-                    1
-                      ? ""
-                      : "s"}{" "}
-                    currently available
-                  </p>
-                ) : (
-                  <p>
-                    Maximum{" "}
-                    {
-                      selectedRoom.totalCapacity
-                    }{" "}
-                    guests
-                  </p>
-                )}
-
-                <p>
-                  ₱
-                  {
-                    selectedRoom.baseRatePerNight
-                  }{" "}
-                  / night
-                  {selectedRoom.type ===
-                  "DORM"
-                    ? " per bed"
-                    : ""}
-                </p>
-              </div>
+            {bedRoom?.type === "DORM" && (
+              <BedPicker key={bedRoom.id + "-" + guests.length + "-" + bedRoom.beds.join(",")}
+                beds={bedRoom.beds}
+                guests={guests.map((guest, i) => ({
+                  name: (guest.firstName + " " + guest.lastName).trim(), field: "guests." + i + ".bedNumber",
+                }))} />
             )}
 
-            {!documentsReady && (
+            {!booking && <label className="flex items-start gap-2">
+              <input type="checkbox" name="walkInDiscount" className="mt-0.5 size-4 shrink-0"
+                checked={walkIn} onChange={e => setWalkIn(e.target.checked)} />
+              <span>Apply the direct walk-in rate (10% off)
+                <span className="block text-xs text-muted-foreground">
+                  Applies to the full room or bed charge for all guests. Use only on full listed rates.
+                </span>
+              </span>
+            </label>}
+            {quote && <div className="space-y-2 rounded-lg bg-muted p-3">
+              <input type="hidden" name="quotedAmount" value={quote.amount} />
+              <h3 className="font-medium">Room estimate · VAT included</h3>
+              {seniors + pwd > 0 && <p className="text-xs text-muted-foreground">
+                Senior/PWD · {seniors + pwd} of {count} {count === 1 ? "guest" : "guests"}.
+                {" "}20% off each eligible guest’s VAT-free share with valid ID at check-in.
+                {seniors + pwd < count && <> Equivalent to {Number((20 * (seniors + pwd) / count).toFixed(2))}%
+                  of the room price before VAT. VAT relief is shown separately.</>}
+              </p>}
+              <BillBreakdown line={quote} />
+            </div>}
+            {!departure && <p className="text-sm text-muted-foreground">
+              Choose a check-out date to verify availability for the entire stay.
+            </p>}
+            {invalidDocuments.length > 0 ? (
+              <div role="alert" className="text-sm text-destructive">
+                Generate a new QR code and upload both sides again for
+                <ul className="list-inside list-disc">
+                  {invalidDocuments.map(({ label }) => (
+                    <li key={label}>{label}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : documents.some(({ upload }) => upload.needsReview) ? (
+              <p role="alert" className="text-sm text-primary">Confirm the ID photos for the edited guest details.</p>
+            ) : !documentsReady && (
               <p className="text-sm text-muted-foreground">
-                Every guest must upload both
-                sides of their primary ID. Every
-                senior guest must also upload both
-                sides of their Senior Citizen ID.
+                Upload both sides of each ID that has no valid photos on file.
               </p>
             )}
 
-            <Button
-              type="submit"
+            <SubmitButton
+              pendingLabel="Creating check-in…"
               className="w-full"
-              disabled={
-                isSubmitting ||
-                !selectedRoomId ||
-                !documentsReady ||
-                guests.length >
-                  maximumGuestCount
-              }
+              disabled={!quote || !selectedRoom || !documentsReady || guests.length > maximumGuestCount}
             >
-              {isSubmitting
-                ? "Creating check-in..."
-                : "Continue to Payment"}
-            </Button>
+              Continue to Payment
+            </SubmitButton>
           </CardContent>
         </Card>
       </div>
     </form>
   );
+}
+
+function ExpiryField({ field, label, day, value, onChange }: {
+  field: string; label: string; day: string; value: string; onChange: (value: string) => void;
+}) {
+  return (
+    <div>
+      <Field type="date" id={field} name={field} label={label} min={day} required
+        value={value} onChange={e => onChange(e.target.value)} />
+      {value && value < day && <p role="alert" className="mt-1 text-sm text-destructive">
+        This ID has expired. Use a valid replacement.
+      </p>}
+    </div>
+  );
+}
+
+function RetainedId({ saved, side, prefix, choice, onReplace }: {
+  saved: SavedId; side: Side; prefix: string; choice?: GuestChoice; onReplace: () => void;
+}) {
+  const primary = side === "primary";
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted p-4 md:col-span-2">
+      <input type="hidden" name={prefix + (primary ? ".reusePrimary" : ".reuseSenior")} value="yes" />
+      <input type="hidden" name={prefix + (primary ? ".primaryIdExpiresOn" : ".seniorCitizenIdExpiresOn")} value={saved.expiresOn!} />
+      {primary && <input type="hidden" name={prefix + ".primaryIdType"} value={saved.type!} />}
+      <div>
+        <p className="font-semibold text-primary">{primary ? "Primary ID" : "Senior Citizen ID"} · Photos on file</p>
+        <p>{saved.type?.replaceAll("_", " ")} {saved.maskedNumber} · Valid through {saved.expiresOn}</p>
+        <p className="text-sm text-muted-foreground">Using saved photos. No new upload needed.</p>
+      </div>
+      {choice?.grant && <IdViewer guest={choice.id} documentKind={side} context={{ kind: "selection", ...choice.grant }} />}
+      <Button type="button" variant="outline" onClick={onReplace}>Use new ID or photos</Button>
+    </div>
+  );
+}
+
+function RefreshNotice({ saved, day, now }: { saved?: SavedId | null; day: string; now: number }) {
+  if (!saved) return null;
+  const reason = saved.reason || (saved.expiresOn && saved.expiresOn < day ? "The saved ID has expired." :
+    saved.deadline <= now ? "The photo retention period has ended." : null);
+  return reason ? <p role="alert" className="text-sm text-primary">{reason} To continue with new photos, enter the ID details and upload both sides.</p> : null;
 }
 
 function Field({
@@ -846,7 +847,6 @@ function IdTypeField({
         onChange={(event) =>
           onChange(event.target.value)
         }
-        className="border-input bg-background ring-offset-background placeholder:text-muted-foreground focus-visible:ring-ring flex h-9 w-full rounded-md border px-3 py-1 text-sm shadow-xs transition-colors focus-visible:ring-1 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
       >
         <option value="" disabled>
           Select ID type
@@ -889,7 +889,7 @@ function getUploadBaseUrl(): string {
     process.env.NEXT_PUBLIC_APP_URL?.trim();
 
   if (!configuredUrl) {
-    return "";
+    return window.location.origin;
   }
 
   const withoutTrailingSlash =
@@ -909,18 +909,33 @@ function getUploadBaseUrl(): string {
   return `http://${withoutTrailingSlash}`;
 }
 
+function UploadCode({ url }: { url: string }) {
+  return <>
+    <div className="mx-auto w-fit max-w-full rounded-lg bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full">
+      <QRCodeSVG value={url} size={220} />
+    </div>
+    <p className="break-all text-xs text-muted-foreground">{url}</p>
+  </>;
+}
+
 function IdUploadQrSection({
+  documentKind,
+  now,
   title,
   description,
   upload,
   onPatch,
 }: IdUploadQrSectionProps) {
   const onPatchRef = useRef(onPatch);
+  const [notice, setNotice] = useState("");
+  const signInAgain = "Please sign in again with the staff account that started this check-in.";
 
   useEffect(() => {
     onPatchRef.current = onPatch;
   }, [onPatch]);
 
+  const problem = uploadProblem(upload, now);
+  const seconds = Math.max(0, Math.ceil((upload.deadline - now) / 1000));
   const uploadUrl = upload.token
     ? `${getUploadBaseUrl()}/id-upload/${encodeURIComponent(
         upload.token,
@@ -928,153 +943,94 @@ function IdUploadQrSection({
     : "";
 
   async function createUploadSession() {
+    const apply = onPatchRef.current;
     try {
-      onPatchRef.current({
+      setNotice("");
+      apply({
         isCreating: true,
       });
 
-      const response = await fetch(
-        "/api/id-upload-sessions",
-        {
-          method: "POST",
-        },
-      );
-
-      const responseText =
-        await response.text();
-
-      let result: {
-        token?: unknown;
-        error?: unknown;
-      } = {};
-
-      if (responseText) {
-        try {
-          result = JSON.parse(
-            responseText,
-          ) as {
-            token?: unknown;
-            error?: unknown;
-          };
-        } catch {
-          throw new Error(
-            "The upload-session API returned an invalid response.",
-          );
-        }
+      const startedAt = Date.now();
+      const response = await fetch("/api/id-upload-sessions", { method: "POST", headers: { "X-PMS-Upload": "1" } });
+      if (response.status === 401 || response.status === 403) {
+        throw new Error(signInAgain);
       }
-
-      if (!response.ok) {
-        throw new Error(
-          typeof result.error === "string"
-            ? result.error
-            : "Could not create upload session.",
-        );
-      }
-
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result) throw new Error("Could not reach the QR service. Please try again.");
       if (
         typeof result.token !== "string" ||
-        !result.token
+        !result.token ||
+        !Number.isFinite(result.remainingMs)
       ) {
-        throw new Error(
-          "The upload-session API did not return a token.",
-        );
+        throw new Error("Invalid upload session. Please try again.");
       }
 
-      onPatchRef.current({
+      // Use server time remaining, conservatively accounting for request latency.
+      apply({
+        ...createEmptyUpload(),
         token: result.token,
-        frontFileKey: "",
-        backFileKey: "",
+        deadline: startedAt + result.remainingMs,
       });
     } catch (error: unknown) {
-      alert(
-        error instanceof Error
-          ? error.message
-          : "Could not create upload session.",
-      );
+      setNotice(error instanceof Error ? error.message : "Could not create upload session.");
     } finally {
-      onPatchRef.current({
+      apply({
         isCreating: false,
       });
     }
   }
 
   useEffect(() => {
-    if (!upload.token) {
-      return;
-    }
+    if (!upload.token || problem || upload.isCreating) return;
 
-    let isCancelled = false;
+    const controller = new AbortController();
+    const apply = onPatchRef.current;
+    const { signal } = controller;
+    let timer: number;
+    const retry = "Can't check the upload right now. Keep this QR code open. Retrying automatically…";
 
     async function checkUploadSession() {
+      if (signal.aborted || Date.now() >= upload.deadline) return;
       try {
         const response = await fetch(
-          `/api/id-upload-sessions/${encodeURIComponent(
-            upload.token,
-          )}`,
-          {
-            method: "GET",
-            cache: "no-store",
-          },
+          `/api/id-upload-sessions/${encodeURIComponent(upload.token)}`,
+          { cache: "no-store", signal },
         );
-
-        if (!response.ok) {
+        const result = await readUploadStatus(response);
+        if (signal.aborted) return;
+        if (result.state === "missing" || result.state === "expired") {
+          setNotice("");
+          apply({
+            problem: result.state,
+            frontVersion: "",
+            backVersion: "",
+          });
           return;
         }
 
-        const result =
-          (await response.json()) as {
-            idFrontFileKey?: unknown;
-            idBackFileKey?: unknown;
-          };
-
-        if (isCancelled) {
-          return;
+        if (result.state === "ok") {
+          setNotice("");
+          const { front, back } = result;
+          if (front !== upload.frontVersion || back !== upload.backVersion) {
+            apply({ frontVersion: front, backVersion: back });
+          }
+        } else {
+          setNotice(result.state === "access" ? signInAgain : retry);
         }
-
-        const patch: Partial<UploadState> =
-          {};
-
-        if (
-          typeof result.idFrontFileKey ===
-          "string"
-        ) {
-          patch.frontFileKey =
-            result.idFrontFileKey;
-        }
-
-        if (
-          typeof result.idBackFileKey ===
-          "string"
-        ) {
-          patch.backFileKey =
-            result.idBackFileKey;
-        }
-
-        if (Object.keys(patch).length > 0) {
-          onPatchRef.current(patch);
-        }
-      } catch (error: unknown) {
-        console.error(
-          "Could not check ID upload status:",
-          error,
-        );
+      } catch {
+        if (signal.aborted) return;
+        setNotice(retry);
       }
+      timer = window.setTimeout(checkUploadSession, 2000);
     }
 
     void checkUploadSession();
-
-    const interval = window.setInterval(
-      () => {
-        void checkUploadSession();
-      },
-      2_000,
-    );
-
     return () => {
-      isCancelled = true;
-      window.clearInterval(interval);
+      controller.abort();
+      window.clearTimeout(timer);
     };
-  }, [upload.token]);
+  }, [upload.token, upload.deadline, upload.isCreating, problem,
+      upload.frontVersion, upload.backVersion]);
 
   return (
     <div className="space-y-4 rounded-xl border p-4">
@@ -1088,7 +1044,15 @@ function IdUploadQrSection({
         </p>
       </div>
 
-      {!upload.token ? (
+      {notice && <p role="status" className="text-sm text-primary">{notice}</p>}
+      {problem && (
+        <p className="text-sm text-destructive">
+          {problem === "expired" ? "QR code expired." : "Upload session not found."}
+          {" "}Generate a new code and upload both sides again.
+        </p>
+      )}
+
+      {!upload.token || problem ? (
         <Button
           type="button"
           onClick={createUploadSession}
@@ -1096,40 +1060,33 @@ function IdUploadQrSection({
         >
           {upload.isCreating
             ? "Generating..."
-            : "Generate QR Code"}
+            : problem ? "Generate a new QR" : "Generate QR Code"}
         </Button>
       ) : (
         <div className="space-y-4">
-          <div className="flex justify-center rounded-lg bg-white p-4">
-            <QRCodeSVG
-              value={uploadUrl}
-              size={220}
-            />
-          </div>
-
-          <p className="break-all text-xs text-muted-foreground">
-            {uploadUrl}
+          <p role="timer" className="text-sm font-medium tabular-nums">
+            Complete registration within {Math.floor(seconds / 60)}:
+            {String(seconds % 60).padStart(2, "0")}
           </p>
+          {!(upload.frontVersion && upload.backVersion) && <UploadCode url={uploadUrl} />}
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <IdPreview
-              title="Front ID"
-              token={upload.token}
-              side="front"
-              fileKey={
-                upload.frontFileKey
-              }
-            />
-
-            <IdPreview
-              title="Back ID"
-              token={upload.token}
-              side="back"
-              fileKey={
-                upload.backFileKey
-              }
-            />
-          </div>
+          {upload.frontVersion && upload.backVersion ?
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-sm font-medium text-primary">Both sides received</p>
+              <UploadPreview key={[upload.token, upload.frontVersion, upload.backVersion].join("/")}
+                token={upload.token} documentKind={documentKind} />
+              <details className="w-full space-y-2">
+                <summary className="cursor-pointer text-sm text-primary">Show upload QR code</summary>
+                <UploadCode url={uploadUrl} />
+              </details>
+              {upload.needsReview && <div className="w-full space-y-2 text-sm">
+                <p>Guest details changed. Check that both photos still match this guest.</p>
+                <Button type="button" variant="outline" onClick={() => onPatch({ needsReview: false })}>
+                  Confirm photos match
+                </Button>
+              </div>}
+            </div> :
+            <p className="text-sm text-muted-foreground">Waiting for front and back photos…</p>}
 
           <Button
             type="button"
@@ -1140,50 +1097,6 @@ function IdUploadQrSection({
             Generate a new QR
           </Button>
         </div>
-      )}
-    </div>
-  );
-}
-
-function IdPreview({
-  title,
-  token,
-  side,
-  fileKey,
-}: {
-  title: string;
-  token: string;
-  side: "front" | "back";
-  fileKey: string;
-}) {
-  return (
-    <div className="space-y-2">
-      <p className="text-sm font-medium">
-        {title}
-      </p>
-
-      <div className="flex min-h-40 items-center justify-center overflow-hidden rounded-lg border bg-muted/30">
-        {fileKey ? (
-          <img
-            src={`/api/id-upload-sessions/${encodeURIComponent(
-              token,
-            )}/image/${side}?v=${encodeURIComponent(
-              fileKey,
-            )}`}
-            alt={title}
-            className="max-h-72 w-full object-contain"
-          />
-        ) : (
-          <p className="p-4 text-center text-sm text-muted-foreground">
-            Waiting for {side} photo
-          </p>
-        )}
-      </div>
-
-      {fileKey && (
-        <p className="text-sm font-medium text-green-600">
-          ✓ Uploaded
-        </p>
       )}
     </div>
   );

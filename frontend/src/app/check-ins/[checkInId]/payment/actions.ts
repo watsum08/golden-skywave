@@ -5,13 +5,14 @@ import {
   PaymentMethod,
   PaymentStatus,
   Prisma,
-  RoomStatus,
-  RoomType,
 } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
+import { logEvent } from "@/lib/staff";
+import { bookingActor } from "@/lib/reservations/access";
+import { chargeIds, outstanding } from "@/lib/folio";
 import { prisma } from "@/lib/prisma";
 
 export type PaymentActionState = {
@@ -24,11 +25,6 @@ class PaymentActionError extends Error {
     this.name = "PaymentActionError";
   }
 }
-
-const OCCUPYING_STATUSES: CheckInStatus[] = [
-  CheckInStatus.PENDING_PAYMENT,
-  CheckInStatus.CHECKED_IN,
-];
 
 function getRequiredString(
   formData: FormData,
@@ -91,34 +87,6 @@ function createReceiptNumber(): string {
   return `GSW-${date}-${suffix}`;
 }
 
-async function getDevelopmentUserId(): Promise<string> {
-  const email =
-    process.env.PMS_DEV_USER_EMAIL?.trim();
-
-  if (!email) {
-    throw new PaymentActionError(
-      "PMS_DEV_USER_EMAIL is missing from .env.local.",
-    );
-  }
-
-  const user = await prisma.user.findUnique({
-    where: {
-      email,
-    },
-    select: {
-      id: true,
-    },
-  });
-
-  if (!user) {
-    throw new PaymentActionError(
-      `No User exists with the email ${email}.`,
-    );
-  }
-
-  return user.id;
-}
-
 export async function recordPaymentAction(
   _previousState: PaymentActionState,
   formData: FormData,
@@ -154,8 +122,8 @@ export async function recordPaymentAction(
       );
     }
 
-    const receivedById =
-      await getDevelopmentUserId();
+    const receivedById = await bookingActor();
+    const expected = getRequiredString(formData, "expectedBalance");
 
     createdPaymentId =
       await prisma.$transaction(
@@ -185,16 +153,8 @@ export async function recordPaymentAction(
                 id: true,
                 status: true,
                 finalAmount: true,
-                payments: {
-                  where: {
-                    status:
-                      PaymentStatus.PAID,
-                  },
-                  select: {
-                    id: true,
-                  },
-                  take: 1,
-                },
+                payments: { where: { status: "PAID" }, select: { amount: true } },
+                folioLines: { where: { paymentId: null }, select: { id: true, amount: true } },
               },
             });
 
@@ -204,27 +164,22 @@ export async function recordPaymentAction(
             );
           }
 
-          if (checkIn.payments.length > 0) {
-            throw new PaymentActionError(
-              "This check-in has already been paid.",
-            );
-          }
-
-          if (
-            checkIn.status !==
-            CheckInStatus.PENDING_PAYMENT
-          ) {
-            throw new PaymentActionError(
-              "Only a pending-payment check-in can be paid.",
-            );
-          }
+          if (await bookingActor(transaction) !== receivedById)
+            throw new PaymentActionError("Sign in again to record payment.");
+          if (checkIn.status !== CheckInStatus.PENDING_PAYMENT && checkIn.status !== CheckInStatus.CHECKED_IN)
+            throw new PaymentActionError("This stay cannot accept payments.");
+          const balance = outstanding(checkIn.finalAmount, checkIn.payments);
+          if (balance.lte(0)) throw new PaymentActionError("There is no outstanding balance.");
+          if (chargeIds(checkIn.folioLines) !== formData.get("expectedLines") ||
+              balance.toFixed(2) !== expected || !outstanding(balance, checkIn.folioLines).isZero())
+            throw new PaymentActionError("The balance has changed. Reload and review the folio before collecting payment.");
 
           const payment =
             await transaction.payment.create({
               data: {
                 checkInId,
-                amount:
-                  checkIn.finalAmount,
+                amount: balance,
+                folioLines: { connect: checkIn.folioLines.map(({ id }) => ({ id })) },
                 method,
                 status:
                   PaymentStatus.PAID,
@@ -253,6 +208,7 @@ export async function recordPaymentAction(
             },
           });
 
+          await logEvent(transaction, receivedById, "PAYMENT_RECORDED", checkInId, method + " · PHP " + balance.toFixed(2));
           return payment.id;
         },
         {
@@ -294,6 +250,10 @@ export async function recordPaymentAction(
     };
   }
 
+  revalidatePath("/");
+  revalidatePath("/reservations", "layout");
+  revalidatePath(`/check-ins/${checkInId}`);
+  revalidatePath("/guests", "layout");
   revalidatePath("/rooms");
   revalidatePath("/check-ins");
   revalidatePath(
@@ -307,199 +267,4 @@ export async function recordPaymentAction(
       createdPaymentId,
     )}`,
   );
-}
-
-export async function cancelPendingCheckInAction(
-  formData: FormData,
-): Promise<void> {
-  const checkInId = getRequiredString(
-    formData,
-    "checkInId",
-  );
-
-  const actorUserId =
-    await getDevelopmentUserId();
-
-  try {
-    await prisma.$transaction(
-      async (transaction) => {
-        const checkInRows =
-          await transaction.$queryRaw<
-            Array<{
-              id: string;
-              roomId: string;
-            }>
-          >`
-            SELECT "id", "roomId"
-            FROM "CheckIn"
-            WHERE "id" = ${checkInId}
-            FOR UPDATE
-          `;
-
-        const lockedCheckIn =
-          checkInRows[0];
-
-        if (!lockedCheckIn) {
-          throw new PaymentActionError(
-            "The check-in was not found.",
-          );
-        }
-
-        await transaction.$queryRaw<
-          Array<{ id: string }>
-        >`
-          SELECT "id"
-          FROM "Room"
-          WHERE "id" = ${lockedCheckIn.roomId}
-          FOR UPDATE
-        `;
-
-        const checkIn =
-          await transaction.checkIn.findUnique({
-            where: {
-              id: checkInId,
-            },
-            select: {
-              status: true,
-              roomId: true,
-              payments: {
-                where: {
-                  status:
-                    PaymentStatus.PAID,
-                },
-                select: {
-                  id: true,
-                },
-                take: 1,
-              },
-            },
-          });
-
-        if (!checkIn) {
-          throw new PaymentActionError(
-            "The check-in was not found.",
-          );
-        }
-
-        if (checkIn.payments.length > 0) {
-          throw new PaymentActionError(
-            "A paid check-in cannot be cancelled from the payment page.",
-          );
-        }
-
-        if (
-          checkIn.status !==
-          CheckInStatus.PENDING_PAYMENT
-        ) {
-          throw new PaymentActionError(
-            "Only a pending-payment check-in can be cancelled.",
-          );
-        }
-
-        await transaction.checkIn.update({
-          where: {
-            id: checkInId,
-          },
-          data: {
-            status:
-              CheckInStatus.CANCELLED,
-            updatedById: actorUserId,
-          },
-        });
-
-        const room =
-          await transaction.room.findUnique({
-            where: {
-              id: checkIn.roomId,
-            },
-            select: {
-              id: true,
-              type: true,
-              status: true,
-              capacityAdults: true,
-              capacityChildren: true,
-            },
-          });
-
-        if (!room) {
-          throw new PaymentActionError(
-            "The room was not found.",
-          );
-        }
-
-        const occupancy =
-          await transaction.checkIn.aggregate({
-            where: {
-              roomId: room.id,
-              status: {
-                in: OCCUPYING_STATUSES,
-              },
-            },
-            _sum: {
-              totalGuests: true,
-            },
-          });
-
-        const occupiedGuests =
-          occupancy._sum.totalGuests ?? 0;
-
-        const totalCapacity =
-          room.capacityAdults +
-          room.capacityChildren;
-
-        let nextStatus: RoomStatus;
-
-        if (room.type === RoomType.DORM) {
-          if (occupiedGuests <= 0) {
-            nextStatus =
-              RoomStatus.AVAILABLE;
-          } else if (
-            occupiedGuests >= totalCapacity
-          ) {
-            nextStatus = RoomStatus.FULL;
-          } else {
-            nextStatus =
-              RoomStatus.OCCUPIED;
-          }
-        } else {
-          nextStatus =
-            occupiedGuests > 0
-              ? RoomStatus.OCCUPIED
-              : RoomStatus.AVAILABLE;
-        }
-
-        await transaction.room.update({
-          where: {
-            id: room.id,
-          },
-          data: {
-            status: nextStatus,
-          },
-        });
-      },
-      {
-        isolationLevel:
-          Prisma.TransactionIsolationLevel
-            .Serializable,
-        maxWait: 5_000,
-        timeout: 10_000,
-      },
-    );
-  } catch (error: unknown) {
-    console.error(
-      "Failed to cancel pending check-in:",
-      error,
-    );
-
-    redirect(
-      `/check-ins/${encodeURIComponent(
-        checkInId,
-      )}/payment?cancelError=1`,
-    );
-  }
-
-  revalidatePath("/rooms");
-  revalidatePath("/check-ins");
-
-  redirect("/rooms");
 }

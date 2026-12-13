@@ -1,13 +1,27 @@
-import Link from "next/link";
+import { outstanding } from "@/lib/folio";
+import Link from "@/components/layout/link";
 import {
   CheckInStatus,
   RoomStatus,
   RoomType,
 } from "@prisma/client";
 
+import { bedInventory, openTasks, stages } from "@/lib/housekeeping";
+import { requireStaff } from "@/lib/staff";
+import { today, iso, pesos } from "@/lib/reservations/calendar";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
-import { Button } from "@/components/ui/button";
+import { ArrowRight, BedSingle, KeyRound, Users } from "lucide-react";
+import { RoomBoard, type RoomTile } from "./room-board";
+
+const statusStyles = {
+  AVAILABLE: "bg-teal-400/10 text-teal-300",
+  OCCUPIED: "bg-sky-400/10 text-sky-300",
+  FULL: "bg-secondary text-secondary-foreground",
+  CLEANING: "bg-primary/10 text-primary",
+  MAINTENANCE: "bg-destructive/10 text-destructive",
+  OUT_OF_ORDER: "bg-destructive/10 text-destructive",
+};
 
 const OCCUPYING_STATUSES: CheckInStatus[] = [
   CheckInStatus.PENDING_PAYMENT,
@@ -51,166 +65,193 @@ function getDisplayedStatus({
 }
 
 export default async function RoomsPage() {
+  const actor = await requireStaff();
+  if (actor.level === "HOUSEKEEPING") {
+    const rooms = await prisma.room.findMany({
+      orderBy: { roomNumber: "asc" },
+      select: { id: true, roomNumber: true, name: true, type: true, status: true,
+        capacityAdults: true, capacityChildren: true },
+    });
+    return (
+      <PageContainer>
+        <h1 className="mb-6 text-3xl font-bold">Room status</h1>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {rooms.map(room => (
+            <section key={room.id} className="rounded-xl border bg-card p-4">
+              <h2 className="font-semibold">Room {room.roomNumber} · {room.name || room.type}</h2>
+              <p className="mt-2 text-sm text-primary">{room.capacityAdults + room.capacityChildren
+                ? room.status.replaceAll("_", " ") : "Storage"}</p>
+            </section>
+          ))}
+        </div>
+      </PageContainer>
+    );
+  }
+  const day = today();
+  const arrivals = await prisma.reservation.findMany({
+    where: { status: "CONFIRMED", arrival: { gte: day } },
+    orderBy: { arrival: "asc" },
+    select: { id: true, arrival: true, guestCount: true, roomId: true },
+  });
   const rooms = await prisma.room.findMany({
+    include: {
+      cleaningTasks: openTasks,
+      checkIns: {
+        where: {
+          status: { in: OCCUPYING_STATUSES },
+        },
+        orderBy: { createdAt: "asc" },
+        select: {
+          id: true,
+          status: true,
+          checkInDate: true,
+          checkOutDate: true,
+          totalGuests: true,
+          finalAmount: true,
+          payments: { where: { status: "PAID" }, select: { amount: true } },
+          reservationId: true,
+          guests: {
+            orderBy: [{ isPrimaryGuest: "desc" }, { createdAt: "asc" }],
+            select: {
+              bedNumber: true,
+              guest: { select: { id: true, firstName: true, lastName: true } },
+            },
+          },
+        },
+      },
+    },
     orderBy: {
       roomNumber: "asc",
     },
   });
 
-  const occupancyRows =
-    rooms.length > 0
-      ? await prisma.checkIn.groupBy({
-          by: ["roomId"],
-          where: {
-            roomId: {
-              in: rooms.map((room) => room.id),
-            },
-            status: {
-              in: OCCUPYING_STATUSES,
-            },
-          },
-          _sum: {
-            totalGuests: true,
-          },
-        })
-      : [];
+  const tiles: RoomTile[] = rooms.map(room => {
+    const number = room.roomNumber;
+    const label = room.name || room.type;
+    const dorm = room.type === RoomType.DORM;
+    const total = room.capacityAdults + room.capacityChildren;
+    const storage = total === 0 && room.type === RoomType.OTHER;
+    const occupied = room.checkIns.reduce((sum, stay) => sum + stay.totalGuests, 0);
+    const inventory = dorm ? bedInventory(room) : null;
+    const remaining = inventory?.ready.length ?? (room.cleaningTasks.length ? 0 : Math.max(0, total - occupied));
+    const status = getDisplayedStatus({
+      storedStatus: room.status, roomType: room.type, occupiedGuests: occupied, totalCapacity: total,
+    });
+    const available = remaining > 0 && (status === RoomStatus.AVAILABLE || (dorm && status === RoomStatus.OCCUPIED));
+    const upcoming = arrivals.filter(a => a.roomId === room.id);
+    const statusText = storage ? "Storage" : inventory?.unassigned ? "Confirm beds" :
+      room.cleaningTasks.length && !available && !["MAINTENANCE", "OUT_OF_ORDER"].includes(status)
+        ? (dorm ? "No ready beds" : stages[room.cleaningTasks[0].stage]) : dorm && available
+      ? remaining + (remaining === 1 ? " bed free" : " beds free")
+      : status[0] + status.slice(1).toLowerCase().replaceAll("_", " ");
 
-  const occupiedByRoomId = new Map(
-    occupancyRows.map((row) => [
-      row.roomId,
-      row._sum.totalGuests ?? 0,
-    ]),
-  );
-
-  return (
-    <PageContainer>
-      <div className="space-y-6">
-        <div>
-          <h1 className="text-3xl font-bold">
-            Rooms
-          </h1>
-
-          <p className="text-muted-foreground">
-            Manage private-room availability and
-            dorm-bed occupancy.
+    const otherPending = room.checkIns.slice(1).filter(s => s.status === CheckInStatus.PENDING_PAYMENT).length;
+    const stays = room.checkIns.map(stay => {
+      const guest = stay.guests[0]?.guest;
+      const name = guest ? `${guest.firstName} ${guest.lastName}` : "Guest not linked";
+      const pending = stay.status === CheckInStatus.PENDING_PAYMENT;
+      const due = outstanding(stay.finalAmount, stay.payments);
+      const href = "/check-ins/" + stay.id;
+      return (
+        <section key={stay.id} className="space-y-1 border-t px-4 py-3 text-sm">
+          <h4 className="font-medium [overflow-wrap:anywhere]">
+            {guest?.id ?
+              <Link href={"/guests/" + guest.id} className="hover:text-primary hover:underline">{name}</Link> : name}
+          </h4>
+          <p className="text-xs text-muted-foreground">
+            {stay.totalGuests} {stay.totalGuests === 1 ? "guest" : "guests"} · {pending ?
+              <span className="text-primary">Pending payment · {pesos(due.toString())} due</span> : "Checked in"}
           </p>
-        </div>
+          {dorm && <p className="text-xs text-primary">Beds · {stay.guests.map(g => g.bedNumber ?? "Unassigned").join(", ")}</p>}
+          <p className="text-xs text-muted-foreground">
+            <span className="sr-only">Check-in </span>{iso(stay.checkInDate)} →{" "}
+            <span className="sr-only">Expected checkout </span>{stay.checkOutDate ? iso(stay.checkOutDate) : "Not set"}
+          </p>
+          <Link href={href} aria-label={`View stay details for ${name}, room ${number}`}
+            className="inline-flex items-center gap-1 py-1 font-medium text-primary hover:underline">
+            View stay details <ArrowRight className="size-3.5" aria-hidden />
+          </Link>
+          {!pending && due.gt(0) && <Link href={href + "/payment"} className="block font-medium text-primary hover:underline">
+            Settle balance · {pesos(due.toString())}
+          </Link>}
+          {pending && (
+            <Link href={href + "/payment"} className="block font-medium text-primary hover:underline">
+              {stay.reservationId ? "Resume payment or return to reservation" : "Resume payment or cancel stay"}
+            </Link>
+          )}
+        </section>
+      );
+    });
 
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {rooms.map((room) => {
-            const totalCapacity =
-              room.capacityAdults +
-              room.capacityChildren;
-
-            const occupiedGuests =
-              occupiedByRoomId.get(room.id) ?? 0;
-
-            const remainingCapacity = Math.max(
-              totalCapacity - occupiedGuests,
-              0,
-            );
-
-            const displayedStatus =
-              getDisplayedStatus({
-                storedStatus: room.status,
-                roomType: room.type,
-                occupiedGuests,
-                totalCapacity,
-              });
-
-            const canCheckIn =
-              room.type === RoomType.DORM
-                ? (displayedStatus ===
-                    RoomStatus.AVAILABLE ||
-                    displayedStatus ===
-                      RoomStatus.OCCUPIED) &&
-                  remainingCapacity > 0
-                : displayedStatus ===
-                  RoomStatus.AVAILABLE;
-
-            return (
-              <div
-                key={room.id}
-                className="rounded-xl border bg-card p-5 shadow-sm"
-              >
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <h2 className="text-xl font-semibold">
-                      Room {room.roomNumber}
-                    </h2>
-
-                    <p className="text-sm text-muted-foreground">
-                      {room.type}
-                    </p>
-                  </div>
-
-                  <span className="rounded-full border px-3 py-1 text-xs">
-                    {displayedStatus}
-                  </span>
-                </div>
-
-                <div className="mt-4 space-y-1">
-                  <p className="text-lg font-semibold">
-                    ₱
-                    {room.baseRatePerNight.toString()}{" "}
-                    / night
-                    {room.type === RoomType.DORM
-                      ? " per bed"
-                      : ""}
-                  </p>
-
-                  {room.type === RoomType.DORM ? (
-                    <>
-                      <p className="text-sm">
-                        {occupiedGuests} /{" "}
-                        {totalCapacity} beds occupied
-                      </p>
-
-                      <p className="text-sm text-muted-foreground">
-                        {remainingCapacity} bed
-                        {remainingCapacity === 1
-                          ? ""
-                          : "s"}{" "}
-                        remaining
-                      </p>
-                    </>
-                  ) : (
-                    <p className="text-sm text-muted-foreground">
-                      Maximum {totalCapacity} guest
-                      {totalCapacity === 1 ? "" : "s"}
-                    </p>
-                  )}
-                </div>
-
-                <div className="mt-5">
-                  {canCheckIn ? (
-                    <Button
-                      asChild
-                      className="w-full"
-                    >
-                      <Link
-                        href={`/check-ins/new?roomId=${room.id}`}
-                      >
-                        Check in
-                      </Link>
-                    </Button>
-                  ) : (
-                    <Button
-                      disabled
-                      className="w-full"
-                    >
-                      {displayedStatus ===
-                      RoomStatus.FULL
-                        ? "Dorm full"
-                        : "Not available"}
-                    </Button>
-                  )}
-                </div>
+    return {
+      id: room.id, number, label, dorm, available,
+      card: (
+        <article id={`room-${room.id}`} aria-label={`Room ${number} · ${label}`}
+          className="scroll-mt-24 rounded-xl border bg-card shadow-sm target:ring-2 target:ring-primary">
+          <div className="space-y-3 p-4">
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <h3 className="text-2xl font-semibold tracking-tight"><span className="sr-only">Room </span>{number}</h3>
+                <span className={"rounded-full px-2 py-1 text-xs font-medium " +
+                  (storage ? "bg-muted text-muted-foreground" : statusStyles[status])}>
+                  {statusText}
+                </span>
               </div>
-            );
-          })}
-        </div>
-      </div>
-    </PageContainer>
-  );
+              <p className="text-sm font-medium">{label}</p>
+            </div>
+            {storage ? <p className="text-sm text-muted-foreground">Not bookable</p> : (
+              <div className="space-y-1 text-sm text-muted-foreground">
+                <p className="flex items-center gap-1.5">
+                  {dorm ? <><BedSingle className="size-4" aria-hidden />{occupied} / {total} beds occupied</> :
+                    <><Users className="size-4" aria-hidden />Maximum {total} {total === 1 ? "guest" : "guests"}</>}
+                </p>
+                <p>{pesos(room.baseRatePerNight.toString())} / {dorm && "bed / "}night</p>
+              </div>
+            )}
+          </div>
+
+          {room.cleaningTasks.length > 0 && (
+            <Link href={"/housekeeping?room=" + room.id} className="block border-t p-4 text-sm text-primary hover:underline">
+              {dorm ? "Cleaning queue · Beds " + room.cleaningTasks.map(t => t.bedNumber).join(", ") : "View housekeeping"}
+            </Link>
+          )}
+          {stays[0]}
+          {stays.length > 1 && (
+            <details className="border-t text-sm">
+              <summary className="cursor-pointer px-4 py-3 text-primary hover:underline">
+                {stays.length - 1} more {stays.length === 2 ? "stay" : "stays"}
+                {otherPending > 0 && ` · ${otherPending} pending payment`}
+              </summary>
+              {stays.slice(1)}
+            </details>
+          )}
+
+
+          {upcoming.length > 0 && (
+            <div className="space-y-1 border-t px-4 py-3 text-sm">
+              <p className="font-medium">Reserved arrivals</p>
+              {upcoming.slice(0, 3).map(a => (
+                <Link key={a.id} className="block text-primary hover:underline" href={"/reservations/" + a.id}>
+                  {+a.arrival === +day ? "Today" : iso(a.arrival)} · {a.guestCount} {a.guestCount === 1 ? "guest" : "guests"}
+                </Link>
+              ))}
+              {upcoming.length > 3 && <Link href={"/reservations?view=all&room=" + room.id}>See all</Link>}
+            </div>
+          )}
+
+          {available && (
+            <Link href={`/check-ins/new?roomId=${room.id}`}
+              aria-label={`Check in to room ${number}`}
+              className="flex items-center gap-2 rounded-b-xl border-t px-4 py-3 text-sm font-medium text-primary hover:bg-muted">
+              <KeyRound aria-hidden className="size-4" />
+              {occupied > 0 ? "Check in more guests" : "Check in"}
+              <ArrowRight aria-hidden className="ml-auto size-4" />
+            </Link>
+          )}
+        </article>
+      ),
+    };
+  });
+
+  return <PageContainer><RoomBoard rooms={tiles} /></PageContainer>;
 }

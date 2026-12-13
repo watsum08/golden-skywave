@@ -1,3 +1,4 @@
+import { photoActor, unavailable } from "@/lib/id-view";
 import { networkInterfaces } from "node:os";
 import { NextResponse, type NextRequest } from "next/server";
 
@@ -80,6 +81,7 @@ export async function GET(request: NextRequest) {
     );
   }
 
+  if (!await photoActor()) return unavailable();
   const address = findCurrentLanIp();
 
   if (!address) {

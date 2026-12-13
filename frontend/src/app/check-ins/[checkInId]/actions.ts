@@ -4,13 +4,15 @@ import {
   CheckInStatus,
   PaymentStatus,
   Prisma,
-  RoomStatus,
-  RoomType,
 } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
-import { prisma } from "@/lib/prisma";
+import { outstanding } from "@/lib/folio";
+import { logEvent } from "@/lib/staff";
+import { bookingActor } from "@/lib/reservations/access";
+import { changeBooking, inventoryTransaction, lockBooking, lockRooms } from "@/lib/reservations/inventory";
+import { activeBeds, bedInventory, openTasks, queueDeparture, refreshRoomStatus, validateBeds } from "@/lib/housekeeping";
 
 class StayActionError extends Error {
   constructor(message: string) {
@@ -18,11 +20,6 @@ class StayActionError extends Error {
     this.name = "StayActionError";
   }
 }
-
-const OCCUPYING_STATUSES: CheckInStatus[] = [
-  CheckInStatus.PENDING_PAYMENT,
-  CheckInStatus.CHECKED_IN,
-];
 
 function getRequiredString(formData: FormData, fieldName: string): string {
   const value = formData.get(fieldName);
@@ -34,151 +31,24 @@ function getRequiredString(formData: FormData, fieldName: string): string {
   return value.trim();
 }
 
-async function getDevelopmentUserId(): Promise<string> {
-  const email = process.env.PMS_DEV_USER_EMAIL?.trim();
-
-  if (!email) {
-    throw new StayActionError("PMS_DEV_USER_EMAIL is missing from .env.local.");
-  }
-
-  const user = await prisma.user.findUnique({
-    where: {
-      email,
-    },
-    select: {
-      id: true,
-    },
+async function lockCheckInAndRoom(transaction: Prisma.TransactionClient, checkInId: string) {
+  const stay = await transaction.checkIn.findUniqueOrThrow({
+    where: { id: checkInId }, select: { roomId: true, reservationId: true },
   });
-
-  if (!user) {
-    throw new StayActionError(`No User exists with the email ${email}.`);
-  }
-
-  return user.id;
-}
-
-function getNextRoomStatus({
-  roomType,
-  occupiedGuests,
-  totalCapacity,
-}: {
-  roomType: RoomType;
-  occupiedGuests: number;
-  totalCapacity: number;
-}): RoomStatus {
-  if (roomType === RoomType.DORM) {
-    if (occupiedGuests <= 0) {
-      return RoomStatus.AVAILABLE;
-    }
-
-    if (occupiedGuests >= totalCapacity) {
-      return RoomStatus.FULL;
-    }
-
-    return RoomStatus.OCCUPIED;
-  }
-
-  return occupiedGuests > 0 ? RoomStatus.OCCUPIED : RoomStatus.AVAILABLE;
-}
-
-async function lockCheckInAndRoom(
-  transaction: Prisma.TransactionClient,
-  checkInId: string,
-): Promise<{
-  checkInId: string;
-  roomId: string;
-}> {
-  const checkInRows = await transaction.$queryRaw<
-    Array<{
-      id: string;
-      roomId: string;
-    }>
-  >`
-      SELECT "id", "roomId"
-      FROM "CheckIn"
-      WHERE "id" = ${checkInId}
-      FOR UPDATE
-    `;
-
-  const lockedCheckIn = checkInRows[0];
-
-  if (!lockedCheckIn) {
-    throw new StayActionError("The check-in was not found.");
-  }
-
-  const roomRows = await transaction.$queryRaw<
-    Array<{
-      id: string;
-    }>
-  >`
-      SELECT "id"
-      FROM "Room"
-      WHERE "id" = ${lockedCheckIn.roomId}
-      FOR UPDATE
-    `;
-
-  if (roomRows.length !== 1) {
-    throw new StayActionError("The room was not found.");
-  }
-
-  return {
-    checkInId: lockedCheckIn.id,
-    roomId: lockedCheckIn.roomId,
-  };
-}
-
-async function refreshRoomStatus(
-  transaction: Prisma.TransactionClient,
-  roomId: string,
-): Promise<void> {
-  const room = await transaction.room.findUnique({
-    where: {
-      id: roomId,
-    },
-    select: {
-      id: true,
-      type: true,
-      capacityAdults: true,
-      capacityChildren: true,
-    },
-  });
-
-  if (!room) {
-    throw new StayActionError("The room was not found.");
-  }
-
-  const occupancy = await transaction.checkIn.aggregate({
-    where: {
-      roomId,
-      status: {
-        in: OCCUPYING_STATUSES,
-      },
-    },
-    _sum: {
-      totalGuests: true,
-    },
-  });
-
-  const occupiedGuests = occupancy._sum.totalGuests ?? 0;
-
-  const totalCapacity = room.capacityAdults + room.capacityChildren;
-
-  await transaction.room.update({
-    where: {
-      id: room.id,
-    },
-    data: {
-      status: getNextRoomStatus({
-        roomType: room.type,
-        occupiedGuests,
-        totalCapacity,
-      }),
-    },
-  });
+  await lockRooms(transaction, [stay.roomId]);
+  const booking = stay.reservationId ? await lockBooking(transaction, stay.reservationId) : null;
+  await bookingActor(transaction);
+  await transaction.$queryRaw`SELECT id FROM "CheckIn" WHERE id = ${checkInId} FOR UPDATE`;
+  return { checkInId, booking };
 }
 
 function revalidateStayPaths(checkInId: string): void {
+  revalidatePath("/");
+  revalidatePath("/reservations", "layout");
+  revalidatePath("/guests", "layout");
   revalidatePath("/rooms");
+  revalidatePath("/housekeeping");
+  revalidatePath("/check-ins/new");
   revalidatePath("/check-ins");
   revalidatePath(`/check-ins/${checkInId}`);
   revalidatePath(`/check-ins/${checkInId}/payment`);
@@ -189,10 +59,11 @@ export async function cancelPendingStayAction(
 ): Promise<void> {
   const checkInId = getRequiredString(formData, "checkInId");
 
+  let reservationId: string | null;
   try {
-    const actorUserId = await getDevelopmentUserId();
+    const actorUserId = await bookingActor();
 
-    await prisma.$transaction(
+    reservationId = await inventoryTransaction(
       async (transaction) => {
         const locked = await lockCheckInAndRoom(transaction, checkInId);
 
@@ -240,12 +111,13 @@ export async function cancelPendingStayAction(
           },
         });
 
+        if (locked.booking) {
+          if (locked.booking.status !== "CONVERTED") throw new StayActionError("Reservation changed.");
+          await changeBooking(transaction, locked.booking, actorUserId, "CONFIRMED", "Unpaid check-in reversed");
+        }
         await refreshRoomStatus(transaction, checkIn.roomId);
-      },
-      {
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-        maxWait: 5_000,
-        timeout: 10_000,
+        await logEvent(transaction, actorUserId, "CHECK_IN_CANCELLED", checkInId);
+        return locked.booking?.id ?? null;
       },
     );
   } catch (error: unknown) {
@@ -256,16 +128,17 @@ export async function cancelPendingStayAction(
 
   revalidateStayPaths(checkInId);
 
-  redirect(`/check-ins/${encodeURIComponent(checkInId)}`);
+  if (reservationId) redirect("/reservations/" + reservationId);
+  redirect(formData.get("origin") === "payment" ? "/rooms" : `/check-ins/${encodeURIComponent(checkInId)}`);
 }
 
 export async function checkOutStayAction(formData: FormData): Promise<void> {
   const checkInId = getRequiredString(formData, "checkInId");
 
   try {
-    const actorUserId = await getDevelopmentUserId();
+    const actorUserId = await bookingActor();
 
-    await prisma.$transaction(
+    await inventoryTransaction(
       async (transaction) => {
         const locked = await lockCheckInAndRoom(transaction, checkInId);
 
@@ -276,15 +149,19 @@ export async function checkOutStayAction(formData: FormData): Promise<void> {
           select: {
             id: true,
             roomId: true,
+            totalGuests: true,
+            finalAmount: true,
+            deposits: { where: { status: "HELD" }, select: { id: true }, take: 1 },
+            guests: { select: { bedNumber: true } },
+            room: { select: { type: true, capacityAdults: true, capacityChildren: true } },
             status: true,
             payments: {
               where: {
                 status: PaymentStatus.PAID,
               },
               select: {
-                id: true,
+                amount: true,
               },
-              take: 1,
             },
           },
         });
@@ -299,8 +176,9 @@ export async function checkOutStayAction(formData: FormData): Promise<void> {
           );
         }
 
-        if (checkIn.payments.length < 1) {
-          throw new StayActionError("This stay has no paid payment record.");
+        if (checkIn.deposits.length) throw new StayActionError("Settle all deposits before checkout.");
+        if (!checkIn.payments.length || !outstanding(checkIn.finalAmount, checkIn.payments).isZero()) {
+          throw new StayActionError("Settle the folio before checkout.");
         }
 
         await transaction.checkIn.update({
@@ -314,12 +192,9 @@ export async function checkOutStayAction(formData: FormData): Promise<void> {
           },
         });
 
+        await queueDeparture(transaction, checkIn);
         await refreshRoomStatus(transaction, checkIn.roomId);
-      },
-      {
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-        maxWait: 5_000,
-        timeout: 10_000,
+        await logEvent(transaction, actorUserId, "CHECKED_OUT", checkInId);
       },
     );
   } catch (error: unknown) {
@@ -331,4 +206,35 @@ export async function checkOutStayAction(formData: FormData): Promise<void> {
   revalidateStayPaths(checkInId);
 
   redirect(`/check-ins/${encodeURIComponent(checkInId)}`);
+}
+
+export async function confirmDormBeds(_: string, form: FormData) {
+  const checkInId = getRequiredString(form, "checkInId");
+  try {
+    await bookingActor();
+    await inventoryTransaction(async tx => {
+      await lockCheckInAndRoom(tx, checkInId);
+      const actor = await bookingActor(tx);
+      const stay = await tx.checkIn.findUniqueOrThrow({
+        where: { id: checkInId, status: { in: ["CHECKED_IN", "PENDING_PAYMENT"] } },
+        select: {
+          guests: { where: { bedNumber: null }, select: { id: true } },
+          room: { select: { id: true, type: true, capacityAdults: true, capacityChildren: true,
+            cleaningTasks: openTasks, checkIns: activeBeds } },
+        },
+      });
+      if (stay.room.type !== "DORM" || !stay.guests.length) throw new StayActionError("No missing beds");
+      const beds = stay.guests.map(g => Number(form.get("bed-" + g.id)));
+      validateBeds(bedInventory(stay.room).vacant, beds);
+      for (const [i, entry] of stay.guests.entries()) {
+        await tx.checkInGuest.update({ where: { id: entry.id, bedNumber: null }, data: { bedNumber: beds[i] } });
+      }
+      await tx.room.update({ where: { id: stay.room.id }, data: { updatedAt: new Date() } });
+      await logEvent(tx, actor, "BEDS_CONFIRMED", checkInId, beds.join(", "));
+    });
+  } catch {
+    return "Could not confirm beds. Refresh and choose a vacant bed for each guest.";
+  }
+  revalidateStayPaths(checkInId);
+  return "";
 }
