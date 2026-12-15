@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { Prisma } from "@prisma/client";
+import { addCashierMovement, lockCashierShift } from "@/lib/cashier-shifts";
 import { staffSession, logEvent } from "@/lib/staff";
 import { supervisors, deskRoles } from "@/lib/staff-roles";
 import { bookingActor } from "@/lib/reservations/access";
@@ -33,7 +34,11 @@ export async function changeDeposit(_: string, form: FormData) {
           throw new BookingError("Select a guest on this stay and enter the lock number.");
         if (String(stay._count.deposits) !== read("version"))
           throw new BookingError("The deposit list changed. Reload before taking another deposit.");
-        await tx.lockerDeposit.create({ data: { checkInId, guestEntryId, lockNumber, takenById: user, amount: 100 } });
+        const shiftId = await lockCashierShift(tx, true);
+        const deposit = await tx.lockerDeposit.create({ data: { checkInId, guestEntryId, lockNumber, takenById: user, amount: 100 } });
+        await addCashierMovement(tx, shiftId, {
+          kind: "DEPOSIT_TAKEN", method: "CASH", amount: deposit.amount, actorId: user, sourceId: deposit.id,
+        });
         await logEvent(tx, user, "LOCK_DEPOSIT_TAKEN", checkInId, "Lock " + lockNumber + " · PHP 100 cash");
         return;
       }
@@ -42,12 +47,17 @@ export async function changeDeposit(_: string, form: FormData) {
       if (operation === "LOST" && (!supervisors.includes(actor.level) || !reason || reason.length > 250))
         throw new BookingError("A manager must record why the lock is lost.");
       const where = { id: read("depositId"), checkInId, status: "HELD" };
-      const held = await tx.lockerDeposit.findUnique({ where, select: { lockNumber: true } });
+      const held = await tx.lockerDeposit.findUnique({ where, select: { id: true, amount: true, lockNumber: true } });
       if (!held) throw new BookingError("This deposit is no longer held. Do not return cash twice.");
+      const shiftId = await lockCashierShift(tx, operation === "RETURNED");
       const changed = await tx.lockerDeposit.updateMany({
         where, data: { status: operation, reason, closedAt: new Date(), closedById: user },
       });
       if (changed.count !== 1) throw new BookingError("Reload and review the deposit.");
+      await addCashierMovement(tx, shiftId, {
+        kind: operation === "RETURNED" ? "DEPOSIT_RETURNED" : "DEPOSIT_FORFEITED",
+        method: "CASH", amount: held.amount, actorId: user, sourceId: held.id,
+      });
       await logEvent(tx, user, "LOCK_DEPOSIT_" + operation, checkInId,
         "Lock " + held.lockNumber + " · PHP 100" + (reason ? " · " + reason : " cash returned"));
     });
@@ -59,6 +69,7 @@ export async function changeDeposit(_: string, form: FormData) {
   }
   revalidatePath("/check-ins/" + checkInId);
   revalidatePath("/activity");
+  revalidatePath("/cashier");
   revalidatePath("/");
   return "";
 }

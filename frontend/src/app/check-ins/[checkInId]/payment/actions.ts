@@ -14,6 +14,10 @@ import { logEvent } from "@/lib/staff";
 import { bookingActor } from "@/lib/reservations/access";
 import { chargeIds, outstanding } from "@/lib/folio";
 import { prisma } from "@/lib/prisma";
+import { canRecordOtaPrepayment, isOtaPrepayment, paymentLabels } from "@/lib/payment-methods";
+import { addCashierMovement, lockCashierShift } from "@/lib/cashier-shifts";
+import { BookingError } from "@/lib/reservations/calendar";
+import { cashChange } from "@/lib/tender";
 
 export type PaymentActionState = {
   error: string | null;
@@ -112,18 +116,23 @@ export async function recordPaymentAction(
         formData,
         "referenceNumber",
       );
+    const reference = method === PaymentMethod.CASH ? null : referenceNumber;
+    const prepaid = isOtaPrepayment(method);
 
     if (
       method !== PaymentMethod.CASH &&
       !referenceNumber
     ) {
       throw new PaymentActionError(
-        "A transaction or approval reference is required for card and GCash payments.",
+        prepaid ? "Enter the OTA booking reference." : "Enter the card approval or GCash reference.",
       );
     }
 
+    if (reference && reference.length > 128)
+      throw new PaymentActionError("Enter a payment reference of at most 128 characters.");
     const receivedById = await bookingActor();
     const expected = getRequiredString(formData, "expectedBalance");
+    const expectedLines = getRequiredString(formData, "expectedLines");
 
     createdPaymentId =
       await prisma.$transaction(
@@ -152,9 +161,10 @@ export async function recordPaymentAction(
               select: {
                 id: true,
                 status: true,
+                reservationId: true,
                 finalAmount: true,
                 payments: { where: { status: "PAID" }, select: { amount: true } },
-                folioLines: { where: { paymentId: null }, select: { id: true, amount: true } },
+                folioLines: { where: { paymentId: null }, select: { id: true, amount: true, kind: true } },
               },
             });
 
@@ -168,11 +178,48 @@ export async function recordPaymentAction(
             throw new PaymentActionError("Sign in again to record payment.");
           if (checkIn.status !== CheckInStatus.PENDING_PAYMENT && checkIn.status !== CheckInStatus.CHECKED_IN)
             throw new PaymentActionError("This stay cannot accept payments.");
+          const correctionCount = await transaction.payment.count({
+            where: { checkInId, correction: { isNot: null } },
+          });
+          if ((formData.get("correctionCount") ?? "0") !== String(correctionCount))
+            throw new PaymentActionError("A payment was corrected. Reload and review the current balance before collecting.");
+
           const balance = outstanding(checkIn.finalAmount, checkIn.payments);
-          if (balance.lte(0)) throw new PaymentActionError("There is no outstanding balance.");
-          if (chargeIds(checkIn.folioLines) !== formData.get("expectedLines") ||
-              balance.toFixed(2) !== expected || !outstanding(balance, checkIn.folioLines).isZero())
+          if (chargeIds(checkIn.folioLines) !== expectedLines || balance.toFixed(2) !== expected) {
+            // Each line belongs to at most one payment. Match the complete set before replaying.
+            const recorded = await transaction.payment.findFirst({
+              where: {
+                checkInId, status: PaymentStatus.PAID, method, referenceNumber: reference, receivedById,
+                folioLines: { some: { id: expectedLines.split(",")[0] } },
+              },
+              select: { id: true, amount: true, folioLines: { select: { id: true } } },
+            });
+            if (recorded?.amount.toFixed(2) === expected && chargeIds(recorded.folioLines) === expectedLines)
+              return recorded.id;
             throw new PaymentActionError("The balance has changed. Reload and review the folio before collecting payment.");
+          }
+          if (balance.lte(0) || !outstanding(balance, checkIn.folioLines).isZero())
+            throw new PaymentActionError("The balance has changed. Reload and review the folio before collecting payment.");
+
+          if (prepaid && !canRecordOtaPrepayment(
+            checkIn.status, !!checkIn.reservationId, checkIn.payments.length, correctionCount, checkIn.folioLines,
+          )) throw new PaymentActionError("OTA prepayment can only settle the original balance of a pending reservation check-in or replace a corrected room payment.");
+
+          if (prepaid) {
+            const verified = getOptionalString(formData, "otaAmount") ?? "";
+            const match = cashChange(verified, balance.toFixed(2));
+            if (match?.change !== "0.00")
+              throw new PaymentActionError("The verified guest prepayment must match the full balance. Review the booking before proceeding.");
+          }
+
+          const cash = method === PaymentMethod.CASH
+            ? cashChange(getOptionalString(formData, "cashTendered") ?? "", balance.toFixed(2))
+            : null;
+          if (method === PaymentMethod.CASH && !cash)
+            throw new PaymentActionError("Enter the cash received. It must cover the balance and have at most two decimal places.");
+
+          const shiftId = await lockCashierShift(transaction, !prepaid);
+          const receiptNumber = createReceiptNumber();
 
           const payment =
             await transaction.payment.create({
@@ -183,19 +230,18 @@ export async function recordPaymentAction(
                 method,
                 status:
                   PaymentStatus.PAID,
-                referenceNumber:
-                  method ===
-                  PaymentMethod.CASH
-                    ? null
-                    : referenceNumber,
-                receiptNumber:
-                  createReceiptNumber(),
+                referenceNumber: reference,
+                receiptNumber,
                 receivedById,
               },
               select: {
                 id: true,
               },
             });
+
+          await addCashierMovement(transaction, shiftId, {
+            kind: "PAYMENT", method, amount: balance, actorId: receivedById, sourceId: payment.id,
+          });
 
           await transaction.checkIn.update({
             where: {
@@ -208,7 +254,11 @@ export async function recordPaymentAction(
             },
           });
 
-          await logEvent(transaction, receivedById, "PAYMENT_RECORDED", checkInId, method + " · PHP " + balance.toFixed(2));
+          const details = [
+            paymentLabels[method], "PHP " + balance.toFixed(2), receiptNumber,
+            ...(cash ? ["Cash received PHP " + cash.tendered, "Change PHP " + cash.change] : []),
+          ];
+          await logEvent(transaction, receivedById, "PAYMENT_RECORDED", checkInId, details.join(" · "));
           return payment.id;
         },
         {
@@ -221,7 +271,7 @@ export async function recordPaymentAction(
       );
   } catch (error: unknown) {
     if (
-      error instanceof PaymentActionError
+      error instanceof PaymentActionError || error instanceof BookingError
     ) {
       return {
         error: error.message,
@@ -235,7 +285,7 @@ export async function recordPaymentAction(
     ) {
       return {
         error:
-          "Another payment operation changed this check-in. Reload and try again.",
+          "Another payment operation changed this check-in. Check the stay’s latest payment before collecting again.",
       };
     }
 
@@ -251,6 +301,7 @@ export async function recordPaymentAction(
   }
 
   revalidatePath("/");
+  revalidatePath("/cashier");
   revalidatePath("/reservations", "layout");
   revalidatePath(`/check-ins/${checkInId}`);
   revalidatePath("/guests", "layout");

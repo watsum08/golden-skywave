@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Prisma } from "@prisma/client";
+import { countryForNationality, nationalityCountries, nationalityFilterValues } from "../lib/nationalities.ts";
 import { masked, resolveGuest } from "../lib/guests.ts";
 import { createEmptyGuest, createEmptyUpload, updateGuestDetails, updateUpload } from "../components/check-ins/guest-state.ts";
 
@@ -11,7 +12,8 @@ process.env.NODE_ENV = "development";
 
 const require = createRequire(import.meta.url);
 require("next/cache").revalidatePath = () => {};
-const db = { user: { findUnique: () => ({ level: "RECEPTIONIST", id: "desk" }) } };
+const db = {
+  staffNote: { findMany: () => [] }, user: { findUnique: () => ({ level: "RECEPTIONIST", id: "desk" }) } };
 const session = mockSession(db);
 globalThis.prisma = db;
 assert.equal((await import("../lib/prisma.ts")).prisma, db);
@@ -39,7 +41,7 @@ function withQrCodes() {
   return guest;
 }
 
-const pair = { frontVersion: "front", backVersion: "back" };
+const frontPhoto = { frontVersion: "front" };
 
 for (const photosFirst of [true, false]) {
   test("typing guest details keeps both QR codes and expiry dates with photos " +
@@ -48,7 +50,7 @@ for (const photosFirst of [true, false]) {
     const original = guest;
     const receivePhotos = () => {
       for (const field of ["primaryUpload", "seniorUpload"]) {
-        guest = updateUpload(guest, field, original[field], pair);
+        guest = updateUpload(guest, field, original[field], frontPhoto);
       }
     };
     if (photosFirst) receivePhotos();
@@ -64,7 +66,6 @@ for (const photosFirst of [true, false]) {
     assert.equal(guest.seniorCitizenIdExpiresOn, original.seniorCitizenIdExpiresOn);
     for (const upload of [guest.primaryUpload, guest.seniorUpload]) {
       assert.equal(upload.frontVersion, "front");
-      assert.equal(upload.backVersion, "back");
       assert.equal(upload.needsReview, false);
     }
     guest = updateGuestDetails(guest, { primaryIdNumber: "CORRECTED" });
@@ -92,7 +93,7 @@ test("reviewing a match keeps uploads, switching profiles discards them and igno
     assert.equal(other.seniorUpload.token, "");
     assert.equal(other.primaryIdExpiresOn, "");
     assert.equal(other.seniorCitizenIdExpiresOn, "");
-    assert.equal(updateUpload(other, "primaryUpload", selected.primaryUpload, pair), other);
+    assert.equal(updateUpload(other, "primaryUpload", selected.primaryUpload, frontPhoto), other);
     const replacement = { ...createEmptyUpload(), token: "late" };
     assert.equal(updateUpload(other, "seniorUpload", selected.seniorUpload, replacement), other);
   }
@@ -165,7 +166,16 @@ test("profiles mask IDs, link receipts, and total only paid lead stays", async (
     stay("CHECKED_IN", true, 1000), stay("CHECKED_OUT", false, 600),
     stay("CANCELLED", true, 900, "REFUNDED"), stay("PENDING_PAYMENT", true, null),
   ] }]);
-  const html = renderToStaticMarkup(await Profile({ params: Promise.resolve({ id: profile.id }) }));
+  const readNotes = db.staffNote.findMany;
+  db.staffNote.findMany = args => {
+    assert.deepEqual(args.where, { guestId: profile.id });
+    return [{ id: "note", body: "Guest requested a quiet room <internal>", createdAt: new Date(),
+      author: { firstName: "Front", lastName: "Desk" } }];
+  };
+  const html = renderToStaticMarkup(await Profile({ params: Promise.resolve({ id: profile.id }), searchParams: Promise.resolve({}) }));
+  db.staffNote.findMany = readNotes;
+  assert.match(html, /Guest requested a quiet room &lt;internal&gt;/);
+  assert.match(html, /Front Desk/);
   assert.ok(html.includes("In-house") && html.includes("Room 301"));
   assert.ok(html.includes("1,000.00") && !html.includes("1,600.00"));
   assert.ok(html.includes("/check-ins/CHECKED_IN/receipt/CHECKED_IN"));
@@ -197,7 +207,7 @@ test("a valid senior card can be previewed at check-in independently of an expir
 
   const render = async (status, eligible) => {
     guest.checkInGuests = [{ ...stay(status, true), ...card, seniorDiscountEligible: eligible }];
-    return renderToStaticMarkup(await Profile({ params: Promise.resolve({ id: profile.id }) }));
+    return renderToStaticMarkup(await Profile({ params: Promise.resolve({ id: profile.id }), searchParams: Promise.resolve({}) }));
   };
   const html = await render("CHECKED_IN", true);
   assert.match(html, /View senior ID/);
@@ -217,6 +227,50 @@ test("directory shows actual visits without contact details or ID numbers", asyn
   assert.ok(html.includes("/guests/profile") && html.includes("Previous guest"));
   assert.ok(html.includes(">1</td>") && !html.includes(">2</td>"));
   assert.ok(!html.includes(profile.phoneNumber) && !html.includes(profile.primaryIdNumber));
+  assert.doesNotMatch(html, /View stay details/);
+});
+
+test("in-house guest rows link to each current stay and keep the profile link", async () => {
+  const second = stay("CHECKED_IN", false, null);
+  Object.assign(second.checkIn, { id: "active-dorm", room: { roomNumber: "302" } });
+  db.guest = {
+    count: () => 1,
+    findMany: ({ distinct, select }) => {
+      if (distinct) return [{ nationality: profile.nationality }];
+      assert.equal(select.checkInGuests.select.checkIn.select.id, true);
+      return [{ ...profile, checkInGuests: [stay("CHECKED_IN", true, null), second, stay("CHECKED_OUT", true, null)] }];
+    },
+  };
+  const html = renderToStaticMarkup(await Directory({ searchParams: Promise.resolve({ status: "in-house" }) }));
+  assert.match(html, /href="\/check-ins\/CHECKED_IN"[^>]*>View stay details/);
+  assert.match(html, /href="\/check-ins\/active-dorm"[^>]*>View stay details/);
+  assert.match(html, /href="\/guests\/profile"[^>]*>View profile/);
+  assert.doesNotMatch(html, /href="\/check-ins\/CHECKED_OUT"/);
+});
+
+test("nationality picker includes official country and territory codes and matches legacy names", () => {
+  assert.equal(nationalityCountries.length, 250);
+  assert.equal(new Set(nationalityCountries.map(c => c.code)).size, nationalityCountries.length);
+  assert.equal(countryForNationality("  filipino  ").code, "PH");
+  assert.equal(countryForNationality("Swiss").code, "CH");
+  assert.equal(countryForNationality("JP").name, "Japan");
+  assert.ok(nationalityFilterValues("Philippines").includes("Filipino"));
+  assert.deepEqual(nationalityFilterValues("Legacy nationality"), ["Legacy nationality"]);
+});
+
+test("filtering for the Philippines includes older Filipino records and displays the flag", async () => {
+  db.guest = {
+    count: ({ where }) => {
+      const [filter] = where.AND;
+      assert.equal(filter.nationality.mode, "insensitive");
+      assert.ok(filter.nationality.in.includes("Filipino") && filter.nationality.in.includes("Philippines"));
+      return 1;
+    },
+    findMany: ({ distinct }) => distinct ? [{ nationality: "Filipino" }] : [{ ...profile, checkInGuests: [] }],
+  };
+  const html = renderToStaticMarkup(await Directory({ searchParams: Promise.resolve({ nationality: "Philippines" }) }));
+  assert.match(html, /fi-ph/);
+  assert.match(html, /Philippines/);
 });
 
 test("anonymous and viewer access fail before reading guests", async () => {

@@ -8,11 +8,22 @@ export function AutoPrintReceipt({ shouldPrint }: { shouldPrint: boolean }) {
       return;
     }
 
-    const timeoutId = window.setTimeout(() => {
-      window.print();
-    }, 300);
+    let cancelled = false;
+    const print = async () => {
+      const image = document.querySelector<HTMLImageElement>("[data-receipt-image]");
+      if (image) {
+        try {
+          await image.decode();
+        } catch {
+          return;
+        }
+      }
+      if (!cancelled) window.print();
+    };
+    const timeoutId = window.setTimeout(() => void print(), 300);
 
     return () => {
+      cancelled = true;
       window.clearTimeout(timeoutId);
     };
   }, [shouldPrint]);

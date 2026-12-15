@@ -226,7 +226,7 @@ test("ID access rejects unrelated stays, missing or expired grants, switched pro
   assert.equal(reads, 0);
 });
 
-test("authorized front, back, check-in and manager review return watermarked pixels, fail closed on storage or audit error", async () => {
+test("authorized front photo from check-in and manager review return watermarked pixels, fail closed on storage or audit error", async () => {
   reset();
   const blank = await sharp({ create: { width: 900, height: 580, channels: 3, background: "white" } }).png().toBuffer();
   let key;
@@ -244,7 +244,7 @@ test("authorized front, back, check-in and manager review return watermarked pix
   const selection = { kind: "selection", ...await checkInGrant(await staffSession(), "guest", new Date().toISOString()) };
   for (const context of [stay, selection, review]) {
     if (context === review) user.level = "MANAGER";
-    const side = context === stay ? "front" : "back";
+    const side = "front";
     const res = await viewId(request(context, "guest", side));
     assert.equal(res.status, 200);
     assert.equal(key, "private-" + side);
@@ -270,7 +270,7 @@ const senior = {
   seniorIdImagesRetainUntil: future, seniorIdImagesDeletedAt: null,
 };
 
-test("reception can verify both sides of a retained senior card with a watermark and separate audit entries", async () => {
+test("reception can verify the front of a retained senior card with a watermark and audit entries", async () => {
   reset();
   const blank = await sharp({ create: { width: 1500, height: 1200, channels: 3, background: "white" } }).png().toBuffer();
   let key;
@@ -281,7 +281,7 @@ test("reception can verify both sides of a retained senior card with a watermark
   db.guest = { findUnique: () => ({ ...senior, primaryIdExpiresOn: new Date(0) }) };
   db.checkInGuest = { findFirst: () => ({ ...senior, seniorDiscountEligible: true }) };
   const selection = { kind: "selection", ...await checkInGrant(await staffSession(), "guest", future.toISOString()) };
-  for (const [context, side] of [[selection, "front"], [stay, "back"], [review, "front"]]) {
+  for (const [context, side] of [[selection, "front"], [stay, "front"], [review, "front"]]) {
     if (context === review) user.level = "MANAGER";
     const result = await viewId(request(context, "guest", side, "senior"));
     assert.equal(result.status, 200);
@@ -303,7 +303,7 @@ test("reception can verify both sides of a retained senior card with a watermark
   assert.equal(key, "private-front");
 });
 
-test("senior access requires its own valid photo pair, authorized context and matching eligible stay", async () => {
+test("senior access requires its own valid front photo, authorized context and matching eligible stay", async () => {
   reset();
   let reads = 0;
   r2.send = () => { reads++; throw Error(); };
@@ -314,10 +314,12 @@ test("senior access requires its own valid photo pair, authorized context and ma
   };
   await deny(review);
   await deny(stay, "unknown");
+  await deny(stay, "pwd");
+  assert.equal((await viewId(request(stay, "guest", "back", "senior"))).status, 403);
   await deny({ kind: "selection", proof: "0".repeat(64), version: future.toISOString(), until: +future });
   const snapshot = { ...senior, seniorDiscountEligible: true };
   for (const changed of [{ seniorDiscountEligible: false }, { seniorCitizenIdFrontFileKey: "different" },
-    { seniorCitizenIdBackFileKey: "different" }, { seniorIdImagesDeletedAt: new Date() },
+    { seniorIdImagesDeletedAt: new Date() },
     { seniorIdImagesRetainUntil: new Date(0) }, { seniorCitizenIdExpiresOn: new Date(0) }]) {
     db.checkInGuest = { findFirst: () => ({ ...snapshot, ...changed }) };
     await deny();
@@ -357,12 +359,12 @@ test("QR upload status and preview require the creating employee, and status exp
   const { token } = await created.json();
   const params = Promise.resolve({ token, side: "front" });
   assert.equal(upload.ownerId, "staff");
-  assert.deepEqual(await readUploadStatus(await pollUpload(post, { params })), { state: "ok", front: "", back: "" });
+  assert.deepEqual(await readUploadStatus(await pollUpload(post, { params })), { state: "ok", front: "" });
   Object.assign(upload, { idFrontFileKey: "private-front", idBackFileKey: "private-back" });
   const status = await pollUpload(post, { params });
   assert.doesNotMatch(await status.clone().text(), /private/);
   const version = String(upload.updatedAt.getTime());
-  assert.deepEqual(await readUploadStatus(status), { state: "ok", front: version, back: version });
+  assert.deepEqual(await readUploadStatus(status), { state: "ok", front: version });
   upload.expiresAt = new Date(0);
   assert.equal((await readUploadStatus(await pollUpload(post, { params }))).state, "expired");
   upload.ownerId = "other";
@@ -374,14 +376,14 @@ test("QR upload status and preview require the creating employee, and status exp
   assert.equal((await createUpload(post)).status, 403);
 });
 
-test("native phone upload posts to the polled session without staff cookies and publishes both sides together", async () => {
+test("native phone upload accepts just the front photo and ignores an old client’s back photo field", async () => {
   reset();
   jar.clear();
   const token = "test-qr";
   const params = Promise.resolve({ token });
   const image = new File(["synthetic"], "test.jpg", { type: "image/jpeg" });
-  const post = () => new Request("http://localhost/api/id-upload-sessions/test-qr", {
-    method: "POST", body: form({ front: image, back: image, token: "old-body-token" }),
+  const post = (legacy = false) => new Request("http://localhost/api/id-upload-sessions/test-qr", {
+    method: "POST", body: form({ front: image, token: "old-body-token", ...(legacy && { back: image }) }),
   });
   let saved;
   const writes = [];
@@ -394,8 +396,7 @@ test("native phone upload posts to the polled session without staff cookies and 
     updateMany: ({ where, data }) => {
       assert.equal(where.token, token);
       assert.equal(where.idFrontFileKey, null);
-      assert.equal(where.idBackFileKey, null);
-      assert.equal(writes.length, 2);
+      assert.equal(writes.length, 1);
       saved = data;
       return { count: 1 };
     },
@@ -405,19 +406,22 @@ test("native phone upload posts to the polled session without staff cookies and 
     const result = await sendPhotos(post(), { params });
     assert.equal(result.status, 303);
     assert.equal(result.headers.get("location"), "/id-upload/test-qr?uploaded=1");
-    assert.deepEqual(saved, { idFrontFileKey: writes[0], idBackFileKey: writes[1] });
+    assert.deepEqual(saved, { idFrontFileKey: writes[0] });
     assert.match(writes[0], /test-qr\/front-/);
-    assert.match(writes[1], /test-qr\/back-/);
     assert.match((await sendPhotos(post(), { params })).headers.get("location"), /error=expired/);
-    assert.equal(writes.length, 2);
-    assert.equal((await sendLegacyPhotos(post())).headers.get("location"), "/id-upload/old-body-token?error=expired");
+    assert.equal(writes.length, 1);
+    assert.equal((await sendLegacyPhotos(post(true))).headers.get("location"), "/id-upload/old-body-token?error=expired");
+    saved = undefined;
+    writes.length = 0;
+    assert.match((await sendPhotos(post(true), { params })).headers.get("location"), /uploaded=1/);
+    assert.equal(writes.length, 1);
   } finally {
     r2.send = original;
     reset();
   }
 });
 
-test("a failed second photo logs the stage without leaking the object key, token or raw exception", async () => {
+test("a failed front photo upload logs the stage without leaking the object key, token or raw exception", async () => {
   const token = "private-token";
   const image = new File(["synthetic"], "test.png", { type: "image/png" });
   const request = new Request("http://localhost/test", { method: "POST", body: form({ front: image, back: image }) });
@@ -427,15 +431,14 @@ test("a failed second photo logs the stage without leaking the object key, token
   let saved = false;
   db.idUploadSession = { findUnique: () => ({ expiresAt: future }), updateMany: () => { saved = true; } };
   r2.send = async command => {
-    if (command.input.Key.includes("/back-"))
-      throw Object.assign(new Error(command.input.Key), { name: "AccessDenied" });
+    throw Object.assign(new Error(command.input.Key), { name: "AccessDenied" });
   };
   console.error = (...args) => errors.push(args);
   try {
     const result = await sendPhotos(request, { params: Promise.resolve({ token }) });
     assert.match(result.headers.get("location"), /error=upload/);
     assert.equal(saved, false);
-    assert.deepEqual(errors, [["ID photo upload failed", { stage: "store back", code: "AccessDenied" }]]);
+    assert.deepEqual(errors, [["ID photo upload failed", { stage: "store front", code: "AccessDenied" }]]);
   } finally {
     console.error = log;
     r2.send = send;

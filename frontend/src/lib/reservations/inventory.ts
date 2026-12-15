@@ -39,7 +39,7 @@ export function checkVersion(booking: Reservation, version: number) {
 export async function changeBooking(tx: Tx, booking: Reservation, actorId: string,
   status: ReservationStatus, reason: string, changes: Partial<Pick<Reservation,
     "arrival" | "departure" | "guestCount" | "roomId" | "leadFirstName" | "leadLastName" |
-    "phone" | "email" | "nightlyRate">> = {}) {
+    "leadNationality" | "phone" | "email" | "nightlyRate" | "source" | "externalReference">> = {}) {
   const version = booking.version + 1;
   return tx.reservation.update({
     where: { id: booking.id, version: booking.version },

@@ -6,7 +6,9 @@ import {
 import Link from "@/components/layout/link";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { DashboardRefresh } from "@/components/layout/dashboard-refresh";
+import { DashboardRoomCalendar } from "@/components/layout/room-calendar";
 import { Button } from "@/components/ui/button";
+import { paymentLabels } from "@/lib/payment-methods";
 import { pesos } from "@/lib/reservations/calendar";
 import { getDashboard, type Dashboard, type Movement } from "./dashboard";
 
@@ -24,14 +26,42 @@ function Metric({ href, icon: Icon, label, value, detail, color, wide }: {
   detail: string; color: string; wide?: boolean;
 }) {
   return (
-    <Link href={href} className={panel + " group p-4 transition-colors hover:border-primary/70 sm:p-5" +
+    <Link href={href} className={panel + " group flex flex-col gap-1.5 p-4 transition-colors hover:border-primary/70 sm:p-5" +
       (wide ? " col-span-2 lg:col-span-1" : "")}>
       <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground group-hover:text-foreground sm:gap-2 sm:text-sm">
         <Icon aria-hidden className={"size-4 shrink-0 " + color} />{label}
       </div>
-      <div className="my-1.5 text-3xl font-semibold tracking-tight [overflow-wrap:anywhere] lg:max-xl:text-2xl">{value}</div>
-      <div className="text-xs text-muted-foreground sm:text-sm">{detail}</div>
+      <div className="text-2xl font-semibold tracking-tight tabular-nums [overflow-wrap:anywhere] xl:text-3xl">{value}</div>
+      <div className="mt-auto text-xs leading-snug text-muted-foreground sm:text-sm">{detail}</div>
     </Link>
+  );
+}
+
+function CashierPrompt({ cashierShift }: Pick<Dashboard, "cashierShift">) {
+  return (
+    <section aria-labelledby="cashier-status"
+      className={"flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 sm:px-5 " +
+        (cashierShift ? "bg-card" : "border-primary/50 bg-primary/10")}>
+      <div className="flex min-w-0 items-start gap-3">
+        <div className={"mt-0.5 rounded-lg p-2 " + (cashierShift ? "bg-teal-300/10 text-teal-300" : "bg-primary/15 text-primary")}>
+          <Wallet aria-hidden className="size-5" />
+        </div>
+        <div>
+          <h2 id="cashier-status" className="font-semibold">
+            {cashierShift ? "Cashier shift is open" : "Open a cashier shift"}
+          </h2>
+          <p className="text-sm text-muted-foreground">
+            {cashierShift
+              ? "Opened by " + cashierShift.openedBy.firstName + " " + cashierShift.openedBy.lastName + " · " +
+                date.format(cashierShift.openedAt) + " at " + clock.format(cashierShift.openedAt)
+              : "Count the cash in the drawer and open a shift before taking payments or locker deposits."}
+          </p>
+        </div>
+      </div>
+      <Button size="sm" variant={cashierShift ? "outline" : "default"} asChild>
+        <Link href="/cashier">{cashierShift ? "View shift" : "Open shift"}</Link>
+      </Button>
+    </section>
   );
 }
 
@@ -39,7 +69,7 @@ function Overview({ data: d }: { data: Dashboard }) {
   const total = d.privateRooms.total + d.beds.total;
   const used = d.privateRooms.occupied + d.beds.occupied;
   return (
-    <section aria-label="Today at a glance" className="grid grid-cols-2 gap-3 lg:grid-cols-[repeat(4,minmax(0,1fr))_1.2fr] xl:gap-4">
+    <section aria-label="Today at a glance" className="grid grid-cols-2 gap-3 lg:grid-cols-5 xl:gap-4">
       <Metric href="#availability" icon={BedDouble} color="text-primary" label="Occupancy"
         value={total ? Math.round(used / total * 100) + "%" : "—"} detail={used + " of " + total + " units in use"} />
       <Metric href="#arrivals" icon={LogIn} color="text-teal-300" label="Arrivals today"
@@ -49,7 +79,7 @@ function Overview({ data: d }: { data: Dashboard }) {
       <Metric href="/guests?status=in-house" icon={Users} color="text-violet-300" label="In-house guests"
         value={d.inHouse} detail={"Across " + count(d.occupiedRooms, "room")} />
       <Metric href="#payments" icon={Wallet} color="text-primary" label="Collected today" wide
-        value={d.collected} detail={count(d.payments.length, "payment") + " received"} />
+        value={d.collected} detail={count(d.counterPaymentCount, "front-desk payment")} />
     </section>
   );
 }
@@ -125,7 +155,7 @@ function Availability({ data: d }: { data: Dashboard }) {
           View rooms <ArrowRight aria-hidden className="size-4" />
         </Link>
       </div>
-      <div className="flex flex-1 flex-col justify-evenly gap-4 px-4 pb-4 sm:px-5">
+      <div className="flex flex-1 flex-col gap-4 px-4 pb-4 sm:px-5">
         <CapacityBar label="Private rooms" group={d.privateRooms} />
         <CapacityBar label="Dorm beds" group={d.beds} />
         <p className="text-xs leading-relaxed text-muted-foreground">
@@ -193,14 +223,15 @@ function Movements({ arrivals, rows }: { arrivals?: boolean; rows: Movement[] })
   );
 }
 
-const methods = { CREDIT_CARD: "Credit card", CASH: "Cash", GCASH: "GCash" };
-
-function Payments({ payments, collected }: Pick<Dashboard, "payments" | "collected">) {
+function Payments({ payments, collected, refunded, refundCount }: Pick<Dashboard, "payments" | "collected" | "refunded" | "refundCount">) {
   return (
     <section id="payments" className={panel}>
       <div className={heading}>
         <h2 className="text-lg font-semibold">Today’s payments</h2>
-        <span className="font-semibold text-primary">{collected}</span>
+        <div className="text-right text-sm text-muted-foreground">
+          <p>{collected} collected at reception</p>
+          {refundCount > 0 && <p>{refunded} refunded at reception</p>}
+        </div>
       </div>
       {!payments.length && <p className="border-t p-6 text-center text-sm text-muted-foreground">No payments received today</p>}
       <ul className="max-h-72 overflow-y-auto">
@@ -211,7 +242,9 @@ function Payments({ payments, collected }: Pick<Dashboard, "payments" | "collect
               <span className="text-muted-foreground">{clock.format(p.paidAt)}</span>
               <span className="col-span-2 row-start-1 text-primary [overflow-wrap:anywhere] sm:col-auto sm:row-auto">{p.receiptNumber}</span>
               <span className="text-right sm:text-left">Room {p.checkIn.room.roomNumber}</span>
-              <span className="text-muted-foreground">{methods[p.method]}</span>
+              <span className="text-muted-foreground">{paymentLabels[p.method]}
+                {p.status !== "PAID" && <span className="block text-xs">{p.status === "REFUNDED" ? "Refunded" : "Voided"}</span>}
+              </span>
               <span className="text-right font-medium">{pesos(p.amount.toString())}</span>
             </Link>
           </li>
@@ -240,16 +273,18 @@ export default async function Home() {
             <Button size="sm" variant="outline" asChild><Link href="/reservations/new"><CalendarPlus /> Reserve</Link></Button>
           </nav>
         </div>
+        <CashierPrompt cashierShift={data.cashierShift} />
         <Overview data={data} />
-        <div className="grid gap-4 lg:grid-cols-[1.15fr_1fr]">
+        <div className="grid gap-4 lg:grid-cols-2">
           <Attention notices={data.notices} />
           <Availability data={data} />
         </div>
-        <div className="grid gap-4 lg:grid-cols-2">
+        <DashboardRoomCalendar calendar={data.roomCalendar} openCleaning={data.cleaning} />
+        <div className="grid items-start gap-4 lg:grid-cols-2">
           <Movements arrivals rows={data.arrivals} />
           <Movements rows={data.departures} />
         </div>
-        <Payments payments={data.payments} collected={data.collected} />
+        <Payments payments={data.payments} collected={data.collected} refunded={data.refunded} refundCount={data.refundCount} />
       </div>
     </PageContainer>
   );

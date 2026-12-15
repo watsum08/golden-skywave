@@ -6,6 +6,7 @@ import { priceCharge } from "@/lib/billing";
 import { catalog } from "@/lib/billing-catalog";
 import { dateOnly, iso, nights, pesos } from "@/lib/reservations/calendar";
 import { SubmitButton } from "@/components/ui/submit-button";
+import { DateField } from "@/components/ui/date-field";
 import { Input } from "@/components/ui/input";
 import { BillBreakdown } from "./bill-breakdown";
 
@@ -70,9 +71,8 @@ export function PostCharge({ checkInId, version, start, day, rate, dorm, count, 
         </label>
         {extension && <>
           <input type="hidden" name="start" value={start ?? ""} />
-          <label className="grid gap-1">New checkout date
-            <Input type="date" name="until" value={until} onChange={e => setUntil(e.target.value)} min={earliest} required />
-          </label>
+          <DateField name="until" label="New checkout date" today={day} first={earliest}
+            start={start ?? undefined} value={until} onChange={setUntil} required />
           <p>From {start} at {pesos(rate)} per {dorm ? "bed per " : ""}night. Availability is checked when posting.</p>
           {expired && <p className="text-primary">A discount ID has expired or is missing. The guest’s share is at full price. Verify before posting.</p>}
         </>}

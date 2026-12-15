@@ -75,12 +75,35 @@ test("a cleaner can claim assigned work, cannot approve it, and a rejected inspe
   assert.equal(tasks[0].stage, "NEEDED");
   assert.equal(room.status, "CLEANING");
   assert.equal(await act("start"), "");
+  assert.equal(tasks[0].assigneeId, "worker");
   assert.equal(await act("finish"), "");
   assert.equal(await act("approve"), "");
   assert.equal(room.status, "AVAILABLE");
   assert.ok(tasks[0].readyAt instanceof Date);
   assert.equal(session.events.at(-1).action, "HOUSEKEEPING_APPROVE");
   assert.match(await act("approve"), /changed/);
+});
+
+test("front desk records cleaning for a housekeeper and the audit identifies who recorded it", async () => {
+  const { tasks, actor, act } = setup();
+  assert.equal(await act("request", { bed: 0 }), "");
+  assert.match(await act("start"), /Select the housekeeper/);
+  assert.match(await act("start", { assignee: "reception" }), /active housekeeper/);
+  assert.equal(await act("start", { assignee: "worker" }), "");
+  const { startedAt } = tasks[0];
+  assert.ok(startedAt instanceof Date);
+  assert.equal(tasks[0].assigneeId, "worker");
+  assert.equal(session.events.at(-1).actorId, "reception");
+  assert.equal(session.events.at(-1).reason, "Housekeeper Test Cleaner");
+
+  Object.assign(actor, { level: "ADMIN", id: "admin" });
+  assert.equal(await act("finish"), "");
+  assert.equal(tasks[0].stage, "INSPECTION");
+  assert.equal(tasks[0].assigneeId, "worker");
+  assert.equal(tasks[0].startedAt, startedAt);
+  assert.ok(tasks[0].finishedAt instanceof Date);
+  assert.equal(session.events.at(-1).actorId, "admin");
+  assert.equal(session.events.at(-1).reason, "Housekeeper Test Cleaner");
 });
 
 test("an unassigned task can be claimed once. Dorm work preserves occupied beds and independent availability", async () => {
@@ -121,11 +144,14 @@ test("maintenance photos are private, re-encoded and cleared when resolved. A ma
   assert.equal(await act("block", issue), "");
   assert.equal(room.status, "MAINTENANCE");
   assert.equal(await act("request", { bed: 0 }), "");
-  for (const action of ["start", "finish", "approve"]) assert.equal(await act(action), "");
+  assert.equal(await act("start", { assignee: "worker" }), "");
+  for (const action of ["finish", "approve"]) assert.equal(await act(action), "");
   assert.equal(room.status, "MAINTENANCE");
-  assert.equal(await act("resolve", issue), "");
+  assert.equal(await act("resolve", { ...issue, note: "Replaced the tap washer." }), "");
   assert.equal(room.status, "AVAILABLE");
   assert.equal(reports[0].photo, null);
+  assert.equal(session.events.at(-1).actorId, actor.id);
+  assert.equal(session.events.at(-1).reason, "Issue: Tap leak\nFix: Replaced the tap washer.");
   assert.equal((await read()).status, 404);
 });
 
@@ -142,7 +168,7 @@ test("board prioritizes arrivals and hides desk actions from housekeeping", () =
   const tasks = rooms.map(({ id }, index) => ({ roomId: id, id, bed: index, version: 1,
     stage: index ? "INSPECTION" : "NEEDED", queued: "8 AM" }));
   const render = desk => renderToStaticMarkup(createElement(WorkBoard, {
-    desk, employee: "worker", rooms, tasks, workers: [], issues: [],
+    desk, employee: "worker", rooms, tasks, workers: [{ id: "worker", firstName: "Test", lastName: "Cleaner" }], issues: [],
   }));
   const staff = render(false);
   assert.match(staff, /Start cleaning/);
@@ -152,5 +178,6 @@ test("board prioritizes arrivals and hides desk actions from housekeeping", () =
   const reception = render(true);
   assert.match(reception, /Approve cleaning/);
   assert.match(reception, /Assign housekeeper/);
+  assert.match(reception, /Assign only/);
   assert.match(reception, /Bed 1/);
 });

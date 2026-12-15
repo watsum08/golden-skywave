@@ -31,9 +31,9 @@ function failureCode(error: unknown) {
   return code && (known.includes(code) || /^P\d{4}$/.test(code)) ? code : "Unknown";
 }
 
-export async function uploadPhotoPair(request: Request, sessionToken?: string): Promise<Response> {
+export async function uploadIdFront(request: Request, sessionToken?: string): Promise<Response> {
   let token = "";
-  let stage = "read photos";
+  let stage = "read photo";
 
   try {
     const formData = await request.formData();
@@ -47,31 +47,17 @@ export async function uploadPhotoPair(request: Request, sessionToken?: string): 
     token = tokenValue;
 
     const front = formData.get("front");
-    const back = formData.get("back");
-
-    if (
-      !(front instanceof File) ||
-      !(back instanceof File) ||
-      !front.size ||
-      !back.size
-    ) {
-      return redirectToSession(token, "error=missing");
-    }
-
+    if (!(front instanceof File) || !front.size) return redirectToSession(token, "error=missing");
     const frontType = front.type.toLowerCase();
-    const backType = back.type.toLowerCase();
-    if (!ALLOWED_TYPES.has(frontType) || !ALLOWED_TYPES.has(backType)) {
-      return redirectToSession(token, "error=invalid");
-    }
-
-    if (front.size > MAX_FILE_SIZE || back.size > MAX_FILE_SIZE) {
+    if (!ALLOWED_TYPES.has(frontType)) return redirectToSession(token, "error=invalid");
+    if (front.size > MAX_FILE_SIZE) {
       return redirectToSession(token, "error=too_large");
     }
 
     stage = "check session";
     const session = await prisma.idUploadSession.findUnique({
       where: { token, owner: { active: true, level: { in: ["ADMIN", "MANAGER", "RECEPTIONIST"] } },
-        idFrontFileKey: null, idBackFileKey: null },
+        idFrontFileKey: null },
       select: { expiresAt: true },
     });
     if (!session || session.expiresAt.getTime() <= Date.now()) {
@@ -80,9 +66,6 @@ export async function uploadPhotoPair(request: Request, sessionToken?: string): 
 
     // Use the existing R2 bucket and the same key convention as the current upload API.
     const frontKey = `guest-ids/sessions/${token}/front-${crypto.randomUUID()}.${ALLOWED_TYPES.get(frontType)}`;
-    const backKey = `guest-ids/sessions/${token}/back-${crypto.randomUUID()}.${ALLOWED_TYPES.get(backType)}`;
-
-    // Await each upload. Do not report success unless both reach R2.
     stage = "store front";
     await r2.send(
       new PutObjectCommand({
@@ -92,21 +75,12 @@ export async function uploadPhotoPair(request: Request, sessionToken?: string): 
         ContentType: frontType,
       }),
     );
-    stage = "store back";
-    await r2.send(
-      new PutObjectCommand({
-        Bucket: R2_BUCKET_NAME,
-        Key: backKey,
-        Body: Buffer.from(await back.arrayBuffer()),
-        ContentType: backType,
-      }),
-    );
 
     // The receptionist's existing GET polling route reads these exact columns.
     stage = "save session";
     const updated = await prisma.idUploadSession.updateMany({
-      where: { token, idFrontFileKey: null, idBackFileKey: null, expiresAt: { gt: new Date() } },
-      data: { idFrontFileKey: frontKey, idBackFileKey: backKey },
+      where: { token, idFrontFileKey: null, expiresAt: { gt: new Date() } },
+      data: { idFrontFileKey: frontKey },
     });
     if (updated.count !== 1) {
       return redirectToSession(token, "error=expired");

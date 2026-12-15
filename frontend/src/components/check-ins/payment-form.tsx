@@ -17,8 +17,12 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { pesos } from "@/lib/reservations/calendar";
+import { isOtaPrepayment, paymentLabels } from "@/lib/payment-methods";
+import { cashChange } from "@/lib/tender";
 
 const initialState: PaymentActionState = {
   error: null,
@@ -31,6 +35,9 @@ export function PaymentForm({
   reserved,
   pending,
   expectedLines,
+  correctionCount = 0,
+  drawerOpen = true,
+  allowPrepaid = pending && reserved,
 }: {
   checkInId: string;
   totalAmount: string;
@@ -38,6 +45,9 @@ export function PaymentForm({
   reserved: boolean;
   pending: boolean;
   expectedLines: string;
+  correctionCount?: number;
+  drawerOpen?: boolean;
+  allowPrepaid?: boolean;
 }) {
   const [
     state,
@@ -52,9 +62,12 @@ export function PaymentForm({
     setPaymentMethod,
   ] = useState("CASH");
 
-  const requiresReference =
-    paymentMethod === "CREDIT_CARD" ||
-    paymentMethod === "GCASH";
+  const [tendered, setTendered] = useState("");
+  const [otaAmount, setOtaAmount] = useState("");
+  const isCash = paymentMethod === "CASH";
+  const prepaid = isOtaPrepayment(paymentMethod);
+  const otaMatches = prepaid && cashChange(otaAmount.trim(), totalAmount)?.change === "0.00";
+  const cash = isCash ? cashChange(tendered.trim(), totalAmount) : null;
 
   return (
     <Card>
@@ -79,6 +92,7 @@ export function PaymentForm({
           className="space-y-4"
         >
           <input type="hidden" name="expectedBalance" value={totalAmount} />
+          <input type="hidden" name="correctionCount" value={correctionCount} />
           <input type="hidden" name="expectedLines" value={expectedLines} />
           <input
             type="hidden"
@@ -102,32 +116,25 @@ export function PaymentForm({
               }
               required
             >
-              <option value="CASH">
-                Cash
-              </option>
-
-              <option value="CREDIT_CARD">
-                Credit card
-              </option>
-
-              <option value="GCASH">
-                GCash
-              </option>
+              {Object.entries(paymentLabels).filter(([method]) => allowPrepaid || !isOtaPrepayment(method))
+                .map(([method, label]) => <option key={method} value={method}>{label}</option>)}
             </select>
           </div>
 
-          {requiresReference && (
+          {!isCash && (
             <div className="space-y-2">
               <Label htmlFor="referenceNumber">
-                {paymentMethod === "GCASH"
+                {prepaid ? "OTA booking reference" : paymentMethod === "GCASH"
                   ? "GCash reference number"
                   : "Card approval/reference number"}{" "}
                 *
               </Label>
 
               <Input
+                key={paymentMethod}
                 id="referenceNumber"
                 name="referenceNumber"
+                maxLength={128}
                 required
               />
             </div>
@@ -135,7 +142,7 @@ export function PaymentForm({
 
           <div className="rounded-lg border bg-muted p-4">
             <p className="text-sm text-muted-foreground">
-              Amount to collect
+              {prepaid ? "Balance to match" : "Amount to collect"}
             </p>
 
             <p className="text-2xl font-bold">
@@ -149,8 +156,40 @@ export function PaymentForm({
             </p>
           </div>
 
-          <SubmitButton pendingLabel="Recording payment…" className="w-full">
-            Complete Payment
+          {isCash && (
+            <div className="space-y-2">
+              <Label htmlFor="cashTendered">Cash received (PHP)</Label>
+              <div className="flex flex-wrap gap-2">
+                <Input id="cashTendered" name="cashTendered" inputMode="decimal"
+                  required maxLength={11} value={tendered} className="min-w-32 flex-1"
+                  onChange={event => setTendered(event.target.value)} aria-describedby="cash-change" />
+                <Button type="button" variant="outline" onClick={() => setTendered(totalAmount)}>
+                  Exact amount
+                </Button>
+              </div>
+              <p id="cash-change" aria-live="polite" className="text-sm text-muted-foreground">
+                {cash ? <>Change due <strong className="text-foreground">{pesos(cash.change)}</strong></> :
+                  tendered.trim() ? "Enter an amount that covers the balance, with up to two decimal places." :
+                  "Enter the cash received to calculate change."}
+              </p>
+            </div>
+          )}
+
+          {prepaid && (
+            <div className="space-y-2">
+              <Label htmlFor="otaAmount">Verified amount paid by the guest (PHP)</Label>
+              <Input id="otaAmount" name="otaAmount" inputMode="decimal" maxLength={11} required
+                value={otaAmount} onChange={event => setOtaAmount(event.target.value)}
+                aria-describedby="ota-payment-help" />
+              <p id="ota-payment-help" className="text-sm text-muted-foreground" aria-live="polite">
+                {otaAmount.trim() && !otaMatches ? "The prepaid amount must match the full balance." :
+                  "Check the guest’s payment in the OTA portal and enter the amount they paid for this stay."}
+              </p>
+            </div>
+          )}
+          <SubmitButton pendingLabel="Recording payment…" className="w-full"
+            disabled={(!prepaid && !drawerOpen) || (isCash && !cash) || (prepaid && !otaMatches)}>
+            {prepaid ? "Record prepayment" : "Complete payment"}
           </SubmitButton>
         </form>
 

@@ -1,27 +1,19 @@
-import { Folio } from "@/components/check-ins/folio";
-import { PaymentStatus } from "@prisma/client";
 import { notFound } from "next/navigation";
 
 import { requireBookingPage } from "@/lib/reservations/access";
-import { prisma } from "@/lib/prisma";
+import { isOtaPrepayment } from "@/lib/payment-methods";
+import { receiptRows, renderReceiptImage } from "@/lib/thermal-receipt";
+import { EmailReceiptForm } from "@/components/check-ins/email-receipt-form";
+import { primaryReceiptGuest } from "@/lib/receipt-email";
+import { receiptEmailConfig } from "@/lib/receipt-email-delivery";
+import { loadReceipt } from "@/lib/receipts";
+import { thermalPrinter } from "@/lib/thermal-printer";
+import { ThermalPrintButton } from "@/components/check-ins/thermal-print-button";
+import Link from "@/components/layout/link";
+import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { PrintReceiptButton } from "@/components/check-ins/print-receipt-button";
 import { AutoPrintReceipt } from "@/components/check-ins/auto-print-receipt";
-
-function formatPeso(value: string): string {
-  return new Intl.NumberFormat("en-PH", {
-    style: "currency",
-    currency: "PHP",
-  }).format(Number(value));
-}
-
-function formatDate(value: Date): string {
-  return new Intl.DateTimeFormat("en-PH", {
-    dateStyle: "medium",
-    timeStyle: "short",
-    timeZone: "Asia/Manila",
-  }).format(value);
-}
 
 export default async function ReceiptPage({
   params,
@@ -39,166 +31,51 @@ export default async function ReceiptPage({
   const { checkInId, paymentId } = await params;
   const { print } = await searchParams;
 
-  const payment = await prisma.payment.findFirst({
-    where: {
-      id: paymentId,
-      checkInId,
-      status: PaymentStatus.PAID,
-    },
-    select: {
-      id: true,
-      amount: true,
-      folioLines: { orderBy: { postedAt: "asc" } },
-      method: true,
-      referenceNumber: true,
-      receiptNumber: true,
-      paidAt: true,
-
-      receivedBy: {
-        select: {
-          firstName: true,
-          lastName: true,
-        },
-      },
-
-      checkIn: {
-        select: {
-          id: true,
-          reservationId: true,
-          checkInDate: true,
-          checkOutDate: true,
-          totalGuests: true,
-          seniorGuestCount: true,
-
-
-          room: {
-            select: {
-              roomNumber: true,
-              name: true,
-              type: true,
-            },
-          },
-
-          guests: {
-            orderBy: {
-              createdAt: "asc",
-            },
-            select: {
-              isPrimaryGuest: true,
-              guest: {
-                select: {
-                  firstName: true,
-                  lastName: true,
-                  email: true,
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-  });
-
+  const payment = await loadReceipt(checkInId, paymentId);
 
   if (!payment) {
     notFound();
   }
 
-  const primaryGuest =
-    payment.checkIn.guests.find((entry) => entry.isPrimaryGuest)?.guest ??
-    payment.checkIn.guests[0]?.guest;
-
-  if (!primaryGuest) {
-    throw new Error("The receipt has no guest.");
-  }
+  const corrected = payment.status !== "PAID";
+  const prepaid = isOtaPrepayment(payment.method);
+  const rows = receiptRows(payment);
+  const preview = await renderReceiptImage(rows);
 
   return (
     <PageContainer>
       <AutoPrintReceipt shouldPrint={print === "1"} />
 
       <div className="mx-auto max-w-2xl space-y-6">
-        <div className="flex items-center justify-between gap-4 print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-4 print:hidden">
           <div>
-            <h1 className="text-3xl font-bold">Payment Complete</h1>
-
-            <p className="text-muted-foreground">The check-in is now active.</p>
+            <h1 className="text-3xl font-bold">{corrected ? "Original receipt" : prepaid ? "OTA prepayment recorded" : "Payment recorded"}</h1>
+            <p className="text-muted-foreground">Receipt {payment.receiptNumber}</p>
           </div>
 
-          <PrintReceiptButton />
+          <div className="flex flex-wrap gap-2">
+            <Button asChild variant="outline">
+              <Link href={"/check-ins/" + encodeURIComponent(checkInId)}>Back to stay</Link>
+            </Button>
+            <PrintReceiptButton />
+            {thermalPrinter() && <ThermalPrintButton checkInId={checkInId} paymentId={paymentId} />}
+          </div>
         </div>
 
-        <article className="rounded-xl border bg-card p-8 text-card-foreground shadow-sm print:border-0 print:bg-white print:text-black print:p-0 print:shadow-none">
-          <header className="border-b pb-6 text-center">
-            <h2 className="text-2xl font-bold">Golden Sky Wave</h2>
+        {!corrected && <EmailReceiptForm checkInId={checkInId} paymentId={paymentId}
+          lastSent={payment.receiptEmailedAt?.toISOString() ?? ""}
+          defaultRecipient={primaryReceiptGuest(payment)?.email ?? ""}
+          configured={!!receiptEmailConfig()} />}
 
-            <p className="text-sm">Hotel Payment Receipt</p>
-          </header>
-
-          <dl className="mt-6 grid gap-3 text-sm">
-            <div className="flex justify-between gap-4">
-              <dt>Receipt number</dt>
-              <dd className="font-medium">{payment.receiptNumber}</dd>
-            </div>
-
-            <div className="flex justify-between gap-4">
-              <dt>Paid</dt>
-              <dd className="text-right font-medium">
-                {formatDate(payment.paidAt)}
-              </dd>
-            </div>
-
-            <div className="flex justify-between gap-4">
-              <dt>Primary guest</dt>
-              <dd className="text-right font-medium">
-                {primaryGuest.firstName} {primaryGuest.lastName}
-              </dd>
-            </div>
-
-            <div className="flex justify-between gap-4">
-              <dt>Room</dt>
-              <dd className="text-right font-medium">
-                {payment.checkIn.room.roomNumber} — {payment.checkIn.room.name || payment.checkIn.room.type}
-              </dd>
-            </div>
-
-            <div className="flex justify-between gap-4">
-              <dt>Guests</dt>
-              <dd className="font-medium">{payment.checkIn.totalGuests}</dd>
-            </div>
-
-            <div className="flex justify-between gap-4">
-              <dt>Payment method</dt>
-              <dd className="font-medium">{payment.method}</dd>
-            </div>
-
-            {payment.referenceNumber && (
-              <div className="flex justify-between gap-4">
-                <dt>Reference</dt>
-                <dd className="font-medium">{payment.referenceNumber}</dd>
-              </div>
-            )}
-          </dl>
-
-          <Folio lines={payment.folioLines} receipt />
-          <dl className="text-sm">
-            <div className="flex justify-between gap-4 border-t pt-3 text-lg font-bold">
-              <dt>Total paid</dt>
-              <dd>{formatPeso(payment.amount.toString())}</dd>
-            </div>
-          </dl>
-
-          <footer className="mt-8 border-t pt-4 text-center text-xs">
-            Received by {payment.receivedBy.firstName}{" "}
-            {payment.receivedBy.lastName}
-          </footer>
+        <article className="mx-auto w-full max-w-[400px] overflow-hidden rounded-lg bg-white shadow-sm print:mx-0 print:w-[80mm] print:max-w-full print:rounded-none print:shadow-none">
+          {/* The browser and ESC/POS printer use the same receipt layout. */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img data-receipt-image src={"data:image/png;base64," + preview.toString("base64")} alt="" className="block w-full" />
+          <div className="sr-only">
+            {rows.map((row, index) => row.kind === "text" && <p key={index}>{row.cells.join("  ")}</p>)}
+            <a href="https://goldenskywave.com">Golden Sky Wave website</a>
+          </div>
         </article>
-
-        <p className="text-xs text-muted-foreground print:hidden">
-          Email delivery is not wired yet. The receipt data and primary guest
-          email are now stored and ready for that next step. Do not treat this
-          page as a BIR-registered official invoice until your accounting
-          requirements and invoice format are configured.
-        </p>
       </div>
     </PageContainer>
   );

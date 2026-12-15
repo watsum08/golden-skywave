@@ -1,5 +1,6 @@
 "use client";
 
+import type { ReservationSource } from "@prisma/client";
 import { useActionState, useEffect, useState } from "react";
 import { BedDouble, CalendarDays, LoaderCircle, Minus, Plus, RefreshCw, UserRound } from "lucide-react";
 import { RoomPicker } from "@/components/check-ins/room-picker";
@@ -8,14 +9,18 @@ import { SubmitButton } from "@/components/ui/submit-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { NationalityPicker } from "@/components/ui/nationality-picker";
 import { dateOnly, iso, pesos, type Offer } from "@/lib/reservations/calendar";
+import { isOtaSource, reservationSources } from "@/lib/reservations/sources";
 import { releaseBooking, saveBooking, searchRooms } from "./actions";
 
 type Edit = { id: string; version: number };
 type Initial = Edit & {
   arrival: string; departure: string; guestCount: number; roomId: string;
   leadFirstName: string; leadLastName: string; phone: string; email: string;
+  leadNationality: string | null;
   subtotal: string;
+  source: ReservationSource | null; externalReference: string | null;
 };
 
 export function BookingForm({ initial, today, requestId }: {
@@ -24,6 +29,8 @@ export function BookingForm({ initial, today, requestId }: {
   const [arrival, setArrival] = useState(initial?.arrival ?? today);
   const [departure, setDeparture] = useState(initial?.departure ?? iso(new Date(+dateOnly(today) + 86400000)));
   const [count, setCount] = useState(String(initial?.guestCount ?? 1));
+  const [source, setSource] = useState<ReservationSource | "">(initial?.source ?? "");
+  const [externalReference, setExternalReference] = useState(initial?.externalReference ?? "");
   const [roomId, setRoom] = useState(initial?.roomId ?? "");
   const [contact, setContact] = useState({
     leadFirstName: initial?.leadFirstName ?? "", leadLastName: initial?.leadLastName ?? "",
@@ -110,7 +117,30 @@ export function BookingForm({ initial, today, requestId }: {
                   onChange={e => setContact({ ...contact, [name]: e.target.value })} />
               </label>
             ))}
+            <NationalityPicker name="leadNationality" defaultValue={initial?.leadNationality ?? ""} />
             <p className="text-muted-foreground sm:col-span-2">Enter a phone number or email. Collect IDs at check-in.</p>
+            <label className="grid min-w-0 gap-2 font-medium">
+              Booking source
+              <select name="source" required={!initial || !!initial.source} value={source}
+                onChange={event => {
+                  setSource(event.target.value as ReservationSource | "");
+                  setExternalReference("");
+                }}>
+                <option value="" disabled={!initial || !!initial.source}>
+                  {initial ? "Source not recorded" : "Select a booking source"}
+                </option>
+                {Object.entries(reservationSources).map(([value, label]) =>
+                  <option key={value} value={value}>{label}</option>
+                )}
+              </select>
+            </label>
+            {isOtaSource(source) && (
+              <label className="grid min-w-0 gap-2 font-medium">
+                {reservationSources[source]} booking reference
+                <Input name="externalReference" required maxLength={128}
+                  value={externalReference} onChange={event => setExternalReference(event.target.value)} />
+              </label>
+            )}
           </CardContent>
         </Card>
       </div>

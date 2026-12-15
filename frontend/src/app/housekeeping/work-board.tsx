@@ -37,10 +37,29 @@ function TaskForm({ item, children }: { item: Task | Issue; children: ReactNode 
   </form>;
 }
 
-function Action({ value, label, secondary = false }: { value: string; label: string; secondary?: boolean }) {
-  return <SubmitButton name="operation" value={value} pendingLabel="Saving…" variant={secondary ? "outline" : "default"}>
+function Action({ value, label, secondary = false, disabled }: { value: string; label: string; secondary?: boolean; disabled?: boolean }) {
+  return <SubmitButton name="operation" value={value} pendingLabel="Saving…" variant={secondary ? "outline" : "default"} disabled={disabled}>
     {label}
   </SubmitButton>;
+}
+
+function DeskCleaningStart({ item, workers }: { item: Task; workers: Worker[] }) {
+  const [worker, setWorker] = useState(workers.some(person => person.id === item.assignee) ? item.assignee ?? "" : "");
+  return <TaskForm item={item}>
+    <label className="grid w-full gap-2 text-sm font-medium">
+      Housekeeper
+      <select aria-label="Assign housekeeper" name="assignee" value={worker} onChange={event => setWorker(event.target.value)}>
+        <option value="">Select housekeeper</option>
+        {workers.map(person => <option key={person.id} value={person.id}>{person.firstName} {person.lastName}</option>)}
+      </select>
+    </label>
+    {workers.length ? (
+      <>
+        <Action value="start" label="Start cleaning" disabled={!worker} />
+        <Action value="assign" label="Assign only" secondary disabled={worker === (item.assignee ?? "")} />
+      </>
+    ) : <p className="text-xs text-muted-foreground">An admin can add a housekeeper to the staff roster.</p>}
+  </TaskForm>;
 }
 
 async function compressPhoto(file: File) {
@@ -160,15 +179,25 @@ export function WorkBoard({ rooms, tasks, workers, employee, desk, issues, initi
           <p className="whitespace-pre-wrap break-words">{i.note}</p>
           {i.photo && <details><summary className="cursor-pointer text-primary">View photo</summary>
             <img loading="lazy" src={"/api/housekeeping/" + i.id + "/photo"} alt={"Maintenance issue in " + room.number} className="mt-2 w-full rounded-lg" /></details>}
-          {desk && <TaskForm item={i}>
-            <Action value="resolve" label="Mark resolved" />
-            {!["MAINTENANCE", "OUT_OF_ORDER"].includes(room.status) && <Action value="block" label="Block whole room" secondary />}
-          </TaskForm>}
+          {desk && <>
+            {!["MAINTENANCE", "OUT_OF_ORDER"].includes(room.status) && <TaskForm item={i}>
+              <Action value="block" label="Block whole room" secondary />
+            </TaskForm>}
+            <details className="space-y-2">
+              <summary className="cursor-pointer text-sm font-medium text-primary">Resolve issue</summary>
+              <TaskForm item={i}>
+                <label className="grid w-full gap-2 text-sm">Fix note (optional)
+                  <textarea name="note" maxLength={600} rows={2} className="w-full rounded-lg border bg-background p-2"
+                    placeholder="What was fixed or who handled it?" />
+                </label>
+                <Action value="resolve" label="Mark resolved" />
+              </TaskForm>
+            </details>
+          </>}
         </article>;
       }) : visible.map(t => {
         const room = byId.get(t.roomId)!;
         const own = !t.assignee || t.assignee === employee;
-        const active = t.stage === "NEEDED" || t.stage === "CLEANING";
         return <article key={t.id + t.version} className="space-y-4 rounded-xl border bg-card p-5">
           <div className="flex flex-wrap items-center justify-between gap-1">
             <h2 className="text-2xl font-bold">{room.number}{t.bed > 0 && " · Bed " + t.bed}</h2>
@@ -176,22 +205,29 @@ export function WorkBoard({ rooms, tasks, workers, employee, desk, issues, initi
           </div>
           <div className="space-y-1 text-sm">
             <p className={columns.find(c => c.key === t.stage)?.color}>{stages[t.stage]} · {room.name}</p>
-            <p>{t.name ?? "Unassigned"}</p>
+            <p>{t.name ? "Housekeeper · " + t.name : "No housekeeper assigned"}</p>
             <p className="text-xs text-muted-foreground">Queued {t.queued}{t.started && " · Started " + t.started}
               {t.finished && " · Finished " + t.finished}{t.ready && " · Approved " + t.ready}</p>
             {["MAINTENANCE", "OUT_OF_ORDER"].includes(room.status) && <p className="text-destructive">Room blocked separately</p>}
           </div>
-          {active && desk && <TaskForm item={t}>
-            <select aria-label="Assign housekeeper" className="min-w-36 flex-1" name="assignee" defaultValue={t.assignee ?? ""}>
-              <option value="">Unassigned</option>
-              {workers.map(w => <option key={w.id} value={w.id}>{w.firstName} {w.lastName}</option>)}
-            </select>
-            <Action value="assign" label="Assign" secondary />
+          {t.stage === "NEEDED" && desk && <DeskCleaningStart item={t} workers={workers} />}
+          {t.stage === "NEEDED" && !desk && own && <TaskForm item={t}><Action value="start" label="Start cleaning" /></TaskForm>}
+          {t.stage === "CLEANING" && (desk || own) && <TaskForm item={t}>
+            <Action value="finish" label={desk ? "Mark cleaning finished" : "Finish cleaning"} />
           </TaskForm>}
-          {active && (desk || own) && <TaskForm item={t}>
-            {t.stage === "NEEDED" ? <Action value="start" label={own ? "Start cleaning" : "Take over and start"} /> :
-              <Action value="finish" label="Finish cleaning" />}
-          </TaskForm>}
+          {t.stage === "CLEANING" && desk && <details className="space-y-2">
+            <summary className="cursor-pointer text-sm text-muted-foreground">Reassign cleaning</summary>
+            <TaskForm item={t}>
+              <label className="grid w-full gap-2 text-sm">
+                New housekeeper
+                <select name="assignee" defaultValue={t.assignee ?? ""}>
+                  <option value="">Unassigned</option>
+                  {workers.map(person => <option key={person.id} value={person.id}>{person.firstName} {person.lastName}</option>)}
+                </select>
+              </label>
+              <Action value="assign" label="Reassign and reset start" secondary />
+            </TaskForm>
+          </details>}
           {t.stage === "INSPECTION" && desk && <TaskForm item={t}>
             <Action value="approve" label="Approve cleaning" />
             <Action value="return" label="Send back" secondary />

@@ -9,7 +9,6 @@ export type UploadState = {
   problem: "expired" | "missing" | null;
   isCreating: boolean;
   frontVersion: string;
-  backVersion: string;
   needsReview: boolean;
 };
 
@@ -46,7 +45,6 @@ export function createEmptyUpload(): UploadState {
     problem: null,
     isCreating: false,
     frontVersion: "",
-    backVersion: "",
     needsReview: false,
   };
 }
@@ -96,7 +94,7 @@ export function updateUpload(
   const current = guest[field];
   if (current.session !== expected.session) return guest;
   const upload = { ...current, ...patch };
-  if (upload.frontVersion && upload.backVersion && (!upload.identity || patch.needsReview === false)) {
+  if (upload.frontVersion && (!upload.identity || patch.needsReview === false)) {
     upload.identity = documentIdentity(guest, field);
   }
   return { ...guest, [field]: upload };

@@ -1,3 +1,4 @@
+import { isOtaPrepayment } from "@/lib/payment-methods";
 import { Prisma } from "@prisma/client";
 import { outstanding } from "@/lib/folio";
 import { prisma } from "@/lib/prisma";
@@ -6,6 +7,7 @@ import { guestRooms } from "@/lib/rooms";
 import { requireBookingPage } from "@/lib/reservations/access";
 import { iso, pesos, today } from "@/lib/reservations/calendar";
 import { allocation, summarize } from "./reservations/summary";
+import { buildRoomCalendar, calendarDay, roomCalendarDays } from "./room-calendar";
 
 export type Movement = {
   name: string;
@@ -37,7 +39,7 @@ export async function getDashboard(now = new Date()) {
   const duringToday = { gte: midnight(day), lt: midnight(new Date(+day + 86400000)) };
 
   // Keep occupancy, reservations and receipts consistent across a concurrent check-in.
-  const [rooms, bookings, payments] = await prisma.$transaction([
+  const [rooms, bookings, payments, refunds, cashierShift] = await prisma.$transaction([
     prisma.room.findMany({
       where: guestRooms,
       orderBy: { roomNumber: "asc" },
@@ -52,7 +54,7 @@ export async function getDashboard(now = new Date()) {
           ] },
           orderBy: { createdAt: "asc" },
           select: {
-            id: true, status: true, totalGuests: true, checkOutDate: true, finalAmount: true,
+            id: true, status: true, totalGuests: true, checkInDate: true, checkOutDate: true, finalAmount: true,
             payments: { where: { status: "PAID" }, select: { amount: true } },
             deposits: { where: { status: "HELD" }, select: { id: true } },
             guests: {
@@ -67,7 +69,7 @@ export async function getDashboard(now = new Date()) {
       where: { OR: [
         { status: "CONVERTED", arrival: day },
         { status: "CONFIRMED", OR: [
-          { arrival: { lte: day } },
+          { arrival: { lt: calendarDay(day, roomCalendarDays) } },
           { room: { status: { in: ["MAINTENANCE", "OUT_OF_ORDER"] } } },
         ] },
       ] },
@@ -78,12 +80,20 @@ export async function getDashboard(now = new Date()) {
       },
     }),
     prisma.payment.findMany({
-      where: { status: "PAID", paidAt: duringToday },
+      where: { paidAt: duringToday },
       orderBy: { paidAt: "desc" },
       select: {
-        id: true, checkInId: true, amount: true, method: true, paidAt: true, receiptNumber: true,
+        id: true, checkInId: true, amount: true, method: true, status: true, paidAt: true, receiptNumber: true,
         checkIn: { select: { room: { select: { roomNumber: true } } } },
       },
+    }),
+    prisma.paymentCorrection.findMany({
+      where: { kind: "REFUNDED", createdAt: duringToday },
+      select: { payment: { select: { amount: true, method: true } } },
+    }),
+    prisma.cashierShift.findFirst({
+      where: { closedAt: null },
+      select: { openedAt: true, openedBy: { select: { firstName: true, lastName: true } } },
     }),
   ], { isolationLevel: "RepeatableRead" });
 
@@ -183,10 +193,14 @@ export async function getDashboard(now = new Date()) {
 
   const priority = { checkout: 0, missed: 1, conflict: 2, payment: 3, maintenance: 4, cleaning: 5 };
   const unfinishedFirst = (a: Movement, b: Movement) => Number(a.done) - Number(b.done);
-  const collected = payments.reduce((sum, p) => sum.plus(p.amount), new Prisma.Decimal(0));
+  const counterPayments = payments.filter(p => p.status !== "VOIDED" && !isOtaPrepayment(p.method));
+  const collected = counterPayments.reduce((sum, p) => sum.plus(p.amount), new Prisma.Decimal(0));
+  const counterRefunds = refunds.filter(r => !isOtaPrepayment(r.payment.method));
+  const refunded = counterRefunds.reduce((sum, r) => sum.plus(r.payment.amount), new Prisma.Decimal(0));
   return {
-    now, inHouse, occupiedRooms, cleaning, maintenance, outOfOrder, privateRooms, beds,
-    payments, collected: pesos(collected.toFixed(2)),
+    now, cashierShift, inHouse, occupiedRooms, cleaning, maintenance, outOfOrder, privateRooms, beds,
+    roomCalendar: buildRoomCalendar(day, rooms, bookings),
+    payments, refunded: pesos(refunded.toFixed(2)), refundCount: counterRefunds.length, counterPaymentCount: counterPayments.length, collected: pesos(collected.toFixed(2)),
     arrivals: arrivals.sort(unfinishedFirst), departures: departures.sort(unfinishedFirst),
     notices: notices.sort((a, b) => priority[a.kind] - priority[b.kind]),
   };

@@ -210,6 +210,11 @@ export default async function RoomsPage() {
             )}
           </div>
 
+          <Link href={"/rooms/" + room.id + "#staff-notes"} aria-label={"Room notes for " + number}
+            className="block border-t px-4 py-3 text-sm font-medium text-primary hover:underline">
+            Room notes
+          </Link>
+
           {room.cleaningTasks.length > 0 && (
             <Link href={"/housekeeping?room=" + room.id} className="block border-t p-4 text-sm text-primary hover:underline">
               {dorm ? "Cleaning queue · Beds " + room.cleaningTasks.map(t => t.bedNumber).join(", ") : "View housekeeping"}

@@ -31,7 +31,7 @@ Changing a role, resetting a password or deactivating a staff member revokes the
 ## Verifying primary and senior citizen IDs
 
 - At check-in, select the matching returning guest. Use **View ID** for the primary document, including a senior card used as the primary ID. Select senior discount eligibility to see **View senior ID** for a separate saved card. Each document has its own expiry and photo retention deadline. Preview permission lasts five minutes for the selected profile version and staff session. Review the match again if it expires. Reusing a valid ID does not require opening a preview.
-- Receptionists can also open either ID from the current stay or guest profile. The server verifies that both photos match the active stay. A separate senior card must have been used for that stay's discount.
+- Receptionists can also open either ID from the current stay or guest profile. The server verifies that the stored front photo matches the active stay. A separate senior card must have been used for that stay's discount.
 - Outside a stay, only managers and administrators can review either current retained ID on a profile. Select a reason first. Replaced, deleted, expired and past-retention photos are unavailable.
 - QR links accept one pair of uploads for 15 minutes. The phone can send photos without a staff login. Only the employee who created that upload can preview or use it. Use a phone-reachable HTTPS address for real uploads. The loopback development server is accessible only from its own computer.
 - Opening either side produces a watermarked preview. The dialog closes after 30 seconds, when the page is hidden or before printing. Screenshots and external cameras remain possible. Keep screens private.
@@ -39,6 +39,10 @@ Changing a role, resetting a password or deactivating a staff member revokes the
 
 ## Before rollout
 
-Use private storage and verify automatic disposal of expired and abandoned uploads. The application blocks saved-photo access after the retention deadline. This does not delete storage objects. Review the separate senior-discount capture workflow and retention policy with the property’s privacy lead before using real documents. Test supported phone camera formats on the deployment host, including HEIC if used. Image decoder support varies by platform.
+Use private storage and verify the [scheduled cleanup](id-photo-cleanup.md) for expired photos and abandoned uploads on the hosted PMS. Saved-photo access ends at the retention deadline. The cleanup removes the object on a successful run. Review the separate senior-discount capture workflow and retention policy with the property’s privacy lead before using real documents. Test supported phone camera formats on the deployment host, including HEIC if used. Image decoder support varies by platform.
 
 Run `yarn test:staff` and `yarn tsx --test tests/*.test.mjs` for offline checks. Use separate browser profiles for administrators, receptionists and housekeeping when testing role changes and sign-out. Use fictional documents for end-to-end testing.
+
+## Internal notes
+
+Reception, managers, and admins can add **Stay notes** in Stay Details, **Guest notes** in a guest profile, and **Room notes** from the Rooms board. Use stay notes for this visit, guest notes for information that should carry forward, and room notes for details about the space. Notes keep their author and Cebu timestamp. Add a follow-up entry if something changes. Avoid storing ID numbers or payment card details in notes.

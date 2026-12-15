@@ -11,9 +11,10 @@ type Props = {
   guests: { id: string; name: string }[];
   supervisor: boolean;
   depositId?: string;
+  drawerOpen?: boolean;
 };
 
-export function DepositForm({ checkInId, version, guests, supervisor, depositId }: Props) {
+export function DepositForm({ checkInId, version, guests, supervisor, depositId, drawerOpen = true }: Props) {
   const [error, action] = useActionState(changeDeposit, "");
   return <form action={action} className="flex flex-wrap items-end gap-3 text-sm"
     onSubmit={event => {
@@ -26,7 +27,7 @@ export function DepositForm({ checkInId, version, guests, supervisor, depositId 
     <input type="hidden" name="version" value={version} />
     {depositId ? <>
       <input type="hidden" name="depositId" value={depositId} />
-      <SubmitButton name="operation" value="RETURNED" pendingLabel="Recording…">Return ₱100 cash</SubmitButton>
+      <SubmitButton disabled={!drawerOpen} name="operation" value="RETURNED" pendingLabel="Recording…">Return ₱100 cash</SubmitButton>
       {supervisor && <details className="min-w-0">
         <summary className="cursor-pointer py-2 text-destructive">Lost lock</summary>
         <div className="flex flex-wrap items-end gap-2">
@@ -43,7 +44,7 @@ export function DepositForm({ checkInId, version, guests, supervisor, depositId 
         </select>
       </label>
       <label>Lock number<Input required name="lockNumber" maxLength={32} autoComplete="off" /></label>
-      <SubmitButton name="operation" value="TAKE" variant="outline" pendingLabel="Recording…">Record ₱100 cash</SubmitButton>
+      <SubmitButton disabled={!drawerOpen} name="operation" value="TAKE" variant="outline" pendingLabel="Recording…">Record ₱100 cash</SubmitButton>
     </>}
     {error && <p role="alert" className="w-full text-destructive">{error}</p>}
   </form>;

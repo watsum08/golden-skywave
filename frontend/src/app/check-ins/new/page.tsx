@@ -113,6 +113,7 @@ export default async function NewCheckInPage({
           id: booking.id, version: booking.version, code: booking.confirmationCode,
           departure: iso(booking.departure), guestCount: booking.guestCount,
           firstName: booking.leadFirstName, lastName: booking.leadLastName,
+          nationality: booking.leadNationality ?? "",
           phone: booking.phone ?? "", email: booking.email ?? "",
         } : undefined}
       />

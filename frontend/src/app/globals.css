@@ -86,6 +86,11 @@
   --sidebar-ring: var(--ring);
 }
 
+@page sales-report {
+  size: A4 portrait;
+  margin: 11mm;
+}
+
 @media print {
   :root {
     color-scheme: light;
@@ -94,6 +99,51 @@
     --card: white;
     --muted-foreground: #4b6071;
     --border: #d4dfe6;
+  }
+
+  .daily-sales-print {
+    page: sales-report;
+    max-width: none;
+    color: #172331;
+    --foreground: #172331;
+    --muted-foreground: #384858;
+    --primary: #172331;
+    --muted: #eef1f4;
+  }
+
+  .daily-sales-print section,
+  .daily-sales-print [data-pdf-summary] > div {
+    padding: 0.45rem;
+  }
+
+  .daily-sales-print h1,
+  .daily-sales-print h2 {
+    break-after: avoid;
+  }
+
+  .daily-sales-print .overflow-x-auto {
+    overflow: visible;
+  }
+
+  .daily-sales-print thead {
+    display: table-header-group;
+  }
+
+  .daily-sales-print table {
+    font-size: 9pt;
+    line-height: 1.25;
+  }
+
+  .daily-sales-print tr,
+  .daily-sales-print [data-pdf-summary] {
+    break-inside: avoid;
+  }
+
+  .daily-sales-print th,
+  .daily-sales-print td {
+    padding: 0.2rem 0.32rem;
+    overflow-wrap: anywhere;
+    vertical-align: top;
   }
 }
 

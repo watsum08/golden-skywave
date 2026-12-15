@@ -1,3 +1,9 @@
+import { NotesPanel } from "@/components/notes/notes-panel";
+import { loadStaffNotes } from "@/lib/staff-notes";
+import { NationalityLabel } from "@/components/ui/nationality-label";
+import { StaffAccount, staffAccountSelect } from "@/components/layout/staff-account";
+import { PaymentCorrectionForm } from "@/components/check-ins/payment-correction-form";
+import { isOtaPrepayment, paymentLabels } from "@/lib/payment-methods";
 import Link from "@/components/layout/link";
 import { CheckInStatus, PaymentStatus } from "@prisma/client";
 import { notFound } from "next/navigation";
@@ -109,11 +115,12 @@ export default async function CheckInDetailsPage({
   searchParams: Promise<{
     cancelError?: string;
     checkOutError?: string;
+    notesPage?: string;
   }>;
 }) {
   const actor = await requireBookingPage();
   const { checkInId } = await params;
-  const { cancelError, checkOutError } = await searchParams;
+  const { cancelError, checkOutError, notesPage } = await searchParams;
 
   const checkIn = await prisma.checkIn.findUnique({
     where: {
@@ -122,6 +129,7 @@ export default async function CheckInDetailsPage({
     select: {
       id: true,
       status: true,
+      notes: true,
 
       roomRatePerNight: true,
       reservationId: true,
@@ -144,6 +152,7 @@ export default async function CheckInDetailsPage({
       finalAmount: true,
 
       createdAt: true,
+      createdBy: { select: staffAccountSelect },
       updatedAt: true,
 
       room: {
@@ -201,6 +210,7 @@ export default async function CheckInDetailsPage({
           receiptNumber: true,
           paidAt: true,
           receiptEmailedAt: true,
+          correction: { include: { correctedBy: { select: staffAccountSelect } } },
 
           receivedBy: {
             select: {
@@ -235,9 +245,11 @@ export default async function CheckInDetailsPage({
 
   const balance = outstanding(checkIn.finalAmount, paidPayments);
   const held = checkIn.deposits.filter(d => d.status === "HELD");
+  const staffNotes = await loadStaffNotes({ kind: "stay", id: checkInId, page: notesPage, legacyNote: checkIn.notes });
+  const drawerOpen = checkIn.status === "CHECKED_IN" && !!await prisma.cashierShift.findFirst({ where: { closedAt: null }, select: { id: true } });
   const depositProps = {
     checkInId: checkIn.id, supervisor: supervisors.includes(actor.level),
-    version: checkIn.deposits.length, guests: checkIn.guests.map(g => ({ id: g.id, name: getFullName(g.guest) })),
+    version: checkIn.deposits.length, drawerOpen, guests: checkIn.guests.map(g => ({ id: g.id, name: getFullName(g.guest) })),
   };
   const cancelled = checkIn.status === "CANCELLED";
   const paymentStatus = cancelled ? "Cancelled" : balance.isZero() ? "Paid" : paidPayments.length ? "Balance due" : "Unpaid";
@@ -332,7 +344,7 @@ export default async function CheckInDetailsPage({
 
             {latestReceiptHref && (
               <Button asChild variant="outline">
-                <Link href={`${latestReceiptHref}?print=1`}>Print receipt</Link>
+                <Link href={`${latestReceiptHref}?print=1`}>Browser print</Link>
               </Button>
             )}
 
@@ -367,6 +379,13 @@ export default async function CheckInDetailsPage({
               <DetailRow
                 label="Check-in date"
                 value={formatDateOnly(checkIn.checkInDate)}
+              />
+
+              <DetailRow
+                label="Check-in recorded by"
+                value={<><StaffAccount account={checkIn.createdBy} />
+                  <span className="block text-xs font-normal text-muted-foreground">{formatDateTime(checkIn.createdAt)} Cebu</span>
+                </>}
               />
 
               <DetailRow
@@ -448,6 +467,8 @@ export default async function CheckInDetailsPage({
           Settle {held.length} locker {held.length === 1 ? "deposit" : "deposits"} before checkout.
           {" "}<a className="underline" href="#deposits">Review deposits</a>
         </p>}
+        <NotesPanel {...staffNotes} />
+
         {!cancelled && <section className="rounded-xl border bg-card p-5 shadow-sm">
           <h2 className="text-lg font-semibold">Guest folio</h2>
           <Folio lines={checkIn.folioLines} />
@@ -466,6 +487,9 @@ export default async function CheckInDetailsPage({
               <span className="text-primary">{formatPeso(String(held.length * 100))} cash held</span>
             </div>
             <p className="text-sm text-muted-foreground">Refundable cash held separately from the guest bill.</p>
+            {checkIn.status === "CHECKED_IN" && !drawerOpen && <p className="text-sm">
+              <Link href="/cashier" className="font-medium text-primary underline">Open a cashier shift</Link> before taking or returning cash.
+            </p>}
             {checkIn.status === "CHECKED_IN" && <DepositForm key={depositProps.version} {...depositProps} />}
             {checkIn.deposits.map(d => (
               <div key={d.id} className="space-y-2 border-t pt-3 text-sm">
@@ -561,7 +585,7 @@ export default async function CheckInDetailsPage({
                       </td>
 
                       <td className="py-3 pr-4 align-top">
-                        {formatOptional(entry.guest.nationality)}
+                        <NationalityLabel value={entry.guest.nationality} />
                       </td>
 
                       <td className="py-3 pr-4 align-top">
@@ -587,6 +611,9 @@ export default async function CheckInDetailsPage({
                           : "—"}
                         {checkIn.status === "CHECKED_IN" && matchesStayDocument(entry, "senior", documentFor(entry.guest, "senior")) &&
                           <div><IdViewer guest={entry.guest.id} documentKind="senior" context={{ kind: "stay", stay: checkIn.id }} /></div>}
+                        {entry.pwdVerifiedAt && entry.pwdExpiresOn && <p className="text-xs text-muted-foreground">
+                          Valid through {formatDateOnly(entry.pwdExpiresOn)}
+                        </p>}
                         {entry.seniorDiscountEligible && entry.seniorCitizenIdExpiresOn &&
                           <p className="text-xs text-muted-foreground">
                             Valid through {formatDateOnly(entry.seniorCitizenIdExpiresOn)}
@@ -600,7 +627,7 @@ export default async function CheckInDetailsPage({
           </div>
 
           <p className="mt-4 text-xs text-muted-foreground">
-            ID numbers are masked. Primary ID views are logged and close after 30 seconds.
+            ID numbers are masked. ID views are logged and close after 30 seconds.
           </p>
         </section>
 
@@ -621,12 +648,8 @@ export default async function CheckInDetailsPage({
           ) : (
             <div className="mt-4 space-y-4">
               {checkIn.payments.map((payment) => {
-                const receiptHref =
-                  payment.status === PaymentStatus.PAID
-                    ? `/check-ins/${encodeURIComponent(
-                        checkIn.id,
-                      )}/receipt/${encodeURIComponent(payment.id)}`
-                    : null;
+                const receiptHref = "/check-ins/" + encodeURIComponent(checkIn.id) +
+                  "/receipt/" + encodeURIComponent(payment.id);
 
                 return (
                   <div key={payment.id} className="rounded-lg border p-4">
@@ -637,7 +660,7 @@ export default async function CheckInDetailsPage({
                         </div>
 
                         <div className="text-sm text-muted-foreground">
-                          {formatEnumLabel(payment.method)} ·{" "}
+                          {paymentLabels[payment.method]} ·{" "}
                           {formatEnumLabel(payment.status)}
                         </div>
                       </div>
@@ -670,18 +693,29 @@ export default async function CheckInDetailsPage({
                       />
                     </dl>
 
-                    {receiptHref && (
-                      <div className="mt-4 flex flex-wrap gap-2">
-                        <Button asChild variant="outline" size="sm">
-                          <Link href={receiptHref}>View receipt</Link>
-                        </Button>
+                    {payment.correction && (
+                      <dl className="mt-4 space-y-2 border-t pt-3 text-sm">
+                        <DetailRow label="Corrected by" value={<StaffAccount account={payment.correction.correctedBy} />} />
+                        <DetailRow label="Corrected at (Cebu)" value={formatDateTime(payment.correction.createdAt)} />
+                        <DetailRow label="Reason" value={payment.correction.reason} />
+                        {payment.correction.refundReference && <DetailRow label="Refund reference" value={payment.correction.refundReference} />}
+                      </dl>
+                    )}
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <Button asChild variant="outline" size="sm">
+                        <Link href={receiptHref}>{payment.status === "PAID" ? "View receipt" : "View original receipt"}</Link>
+                      </Button>
 
-                        <Button asChild variant="outline" size="sm">
-                          <Link href={`${receiptHref}?print=1`}>
-                            Print receipt
-                          </Link>
-                        </Button>
-                      </div>
+                      <Button asChild variant="outline" size="sm">
+                        <Link href={`${receiptHref}?print=1`}>
+                          Print receipt
+                        </Link>
+                      </Button>
+                    </div>
+                    {payment.status === "PAID" && checkIn.status === "CHECKED_IN" && supervisors.includes(actor.level) && (
+                      <PaymentCorrectionForm checkInId={checkIn.id} paymentId={payment.id}
+                        amount={payment.amount.toFixed(2)} cash={payment.method === "CASH"}
+                        canRefund={drawerOpen || isOtaPrepayment(payment.method)} />
                     )}
                   </div>
                 );

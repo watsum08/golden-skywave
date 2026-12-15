@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import "flag-icons/css/flag-icons.min.css";
 import "./globals.css";
 import { staffSession } from "@/lib/staff";
 import { Header } from "@/components/layout/Header";
@@ -35,14 +36,15 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
   const actor = await staffSession();
+  const initialTime = Date.now();
   return (
     <html lang="en" className="dark">
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
-        <Header staff={actor ? {
+        <Header initialTime={initialTime} staff={actor ? {
           name: actor.firstName + " " + actor.lastName, level: actor.level, change: actor.mustChangePassword,
-          remaining: Math.max(0, actor.deadline - Date.now()),
+          remaining: Math.max(0, actor.deadline - initialTime),
         } : null} />
         {children}
       </body>

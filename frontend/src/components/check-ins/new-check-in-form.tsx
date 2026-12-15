@@ -22,6 +22,8 @@ import {
 import { IdViewer, UploadPreview } from "./id-viewer";
 import { RoomPicker } from "./room-picker";
 import { StayDates } from "./stay-dates";
+import { NationalityPicker } from "@/components/ui/nationality-picker";
+import { DateField } from "@/components/ui/date-field";
 import { readUploadStatus } from "@/lib/upload-status";
 import { BedPicker } from "./bed-picker";
 import { GuestMatch, type GuestChoice } from "./guest-match";
@@ -54,6 +56,7 @@ type NewCheckInFormProps = {
   booking?: {
     id: string; version: number; code: string; departure: string; guestCount: number;
     firstName: string; lastName: string; phone: string; email: string;
+    nationality: string;
   };
 };
 
@@ -80,9 +83,10 @@ function storedId(guest: GuestFormState, side: Side, now: number, day: string) {
   if (!saved || saved.reason || !saved.expiresOn || saved.expiresOn < day || saved.deadline <= now) return null;
   const enteredExpiry = side === "primary" ? guest.primaryIdExpiresOn : guest.seniorCitizenIdExpiresOn;
   if (enteredExpiry && enteredExpiry !== saved.expiresOn) return null;
-  const upload = side === "primary" ? guest.primaryUpload : guest.seniorUpload;
+  const upload = guest[`${side}Upload`];
   if (upload.isCreating || upload.token) return null;
-  if (side === "primary" ? guest.freshPrimary : guest.freshSenior || guest.seniorCitizenIdNumber) return null;
+  const replacing = side === "primary" ? guest.freshPrimary : guest.freshSenior || guest.seniorCitizenIdNumber;
+  if (replacing) return null;
   return saved;
 }
 
@@ -104,8 +108,7 @@ function isUploadReady(upload: UploadState, now: number) {
       !upload.isCreating &&
       !upload.needsReview &&
       !uploadProblem(upload, now) &&
-      upload.frontVersion &&
-      upload.backVersion,
+      upload.frontVersion,
   );
 }
 
@@ -145,8 +148,8 @@ export function NewCheckInForm({
         primaryIdType: suggestedGuest.primaryIdType ?? "" };
     }
     if (index || !booking) return guest;
-    const { firstName, lastName, phone, email } = booking;
-    return { ...guest, firstName, lastName, phone, email };
+    const { firstName, lastName, phone, email, nationality } = booking;
+    return { ...guest, firstName, lastName, phone, email, nationality };
   }));
 
   const nextGuestSequence = useRef((booking?.guestCount ?? 1) + 1);
@@ -213,6 +216,7 @@ export function NewCheckInForm({
     largestAvailableCapacity;
 
   const [now, setNow] = useState(Date.now);
+  const [requiredFieldError, setRequiredFieldError] = useState("");
   const currentDay = iso(propertyToday(new Date(now)));
   const documents = requiredDocuments(guests, now, currentDay);
   const hasActiveSession = guests.some(g =>
@@ -244,6 +248,7 @@ export function NewCheckInForm({
     clientId: string,
     patch: Partial<GuestFormState>,
   ) {
+    if (patch.nationality || patch.primaryIdExpiresOn || patch.seniorCitizenIdExpiresOn || patch.pwdExpiresOn) setRequiredFieldError("");
     setGuests((currentGuests) =>
       currentGuests.map((guest) => {
         if (guest.clientId !== clientId) return guest;
@@ -259,7 +264,7 @@ export function NewCheckInForm({
     patch: Partial<UploadState>,
   ) {
     if (patch.deadline) setNow(Date.now());
-    const field = uploadType === "primary" ? "primaryUpload" : "seniorUpload";
+    const field = `${uploadType}Upload` as const;
     setGuests(current => current.map(guest =>
       guest.clientId === clientId ? updateUpload(guest, field, expected, patch) : guest,
     ));
@@ -315,6 +320,21 @@ export function NewCheckInForm({
     <form
       action={formAction}
       onSubmit={(event) => {
+        const missingNationality = event.currentTarget.querySelector<HTMLButtonElement>("[data-required-nationality-missing]");
+        if (missingNationality) {
+          event.preventDefault();
+          setRequiredFieldError("Select a nationality for each guest.");
+          missingNationality.focus();
+          return;
+        }
+        const missingDate = event.currentTarget.querySelector<HTMLButtonElement>("[data-required-date-missing]");
+        if (missingDate) {
+          event.preventDefault();
+          setRequiredFieldError("Choose a valid expiry date for each required ID.");
+          missingDate.focus();
+          return;
+        }
+        setRequiredFieldError("");
         const review = event.currentTarget.querySelector<HTMLElement>("[data-guest-review]");
         if (review) {
           event.preventDefault();
@@ -520,22 +540,8 @@ export function NewCheckInForm({
                     </>
                   )}
 
-                  <Field
-                    id={`${prefix}.nationality`}
-                    name={`${prefix}.nationality`}
-                    label="Nationality"
-                    value={guest.nationality}
-                    onChange={(event) =>
-                      updateGuest(
-                        guest.clientId,
-                        {
-                          nationality:
-                            event.target.value,
-                        },
-                      )
-                    }
-                    required
-                  />
+                  <NationalityPicker name={prefix + ".nationality"} value={guest.nationality} required
+                    onChange={nationality => updateGuest(guest.clientId, { nationality })} />
 
                   {primary ? (
                     <RetainedId side="primary" saved={primary} prefix={prefix} choice={guest.choice}
@@ -576,60 +582,42 @@ export function NewCheckInForm({
                         documentKind="primary"
                         now={now}
                         title={`Upload Guest ${index + 1} ID with phone`}
-                        description="Upload the front and back of this guest's primary ID."
+                        description="Upload a photo of the front of this guest's primary ID."
                         upload={guest.primaryUpload}
                         onPatch={patch => patchGuestUpload(guest.clientId, "primary", guest.primaryUpload, patch)}
                       />
                     </div>
                   )}
 
-                  <div className="flex items-center gap-2 md:col-span-2">
-                    <input
-                      id={`${prefix}.isSeniorCitizen`}
-                      disabled={guest.pwd}
-                      name={`${prefix}.isSeniorCitizen`}
-                      type="checkbox"
-                      className="size-4"
-                      checked={
-                        guest.isSeniorCitizen
-                      }
-                      onChange={(event) =>
-                        updateGuest(
-                          guest.clientId,
-                          {
-                            isSeniorCitizen:
-                              event.target
-                                .checked,
-                          },
-                        )
-                      }
-                    />
-
-                    <Label
-                      htmlFor={`${prefix}.isSeniorCitizen`}
-                    >
-                      This guest is eligible for
-                      the Senior Citizen discount
-                    </Label>
-                  </div>
-
-                  {!guest.isSeniorCitizen && <label className="flex items-center gap-2 md:col-span-2">
-                    <input className="size-4" type="checkbox" name={prefix + ".pwd"} checked={guest.pwd}
-                      onChange={e => updateGuest(guest.clientId, { pwd: e.target.checked })} />
-                    Apply the PWD discount
-                  </label>}
-                  {guest.pwd && <div className="grid gap-4 rounded-lg border p-4 md:col-span-2 md:grid-cols-2">
-                    <Field id={prefix + ".pwdIdNumber"} name={prefix + ".pwdIdNumber"} label="PWD ID number"
-                      maxLength={100} required value={guest.pwdIdNumber}
-                      onChange={e => updateGuest(guest.clientId, { pwdIdNumber: e.target.value })} />
-                    <ExpiryField field={prefix + ".pwdExpiresOn"} label="PWD ID valid through" day={currentDay}
-                      value={guest.pwdExpiresOn} onChange={value => updateGuest(guest.clientId, { pwdExpiresOn: value })} />
-                    <label className="flex items-center gap-2 md:col-span-2">
-                      <input key={identityKey(guest) + guest.pwdIdNumber + guest.pwdExpiresOn} required
-                        type="checkbox" name={prefix + ".pwdVerified"} className="size-4" />
-                      I verified this guest’s PWD ID and eligibility.
-                    </label>
-                  </div>}
+                  <fieldset className="space-y-2 md:col-span-2">
+                    <legend className="font-medium">Guest discount</legend>
+                    <div className="flex flex-wrap gap-x-5 gap-y-2">
+                      {([["none", "None"], ["senior", "Senior Citizen"], ["pwd", "PWD"]] as const).map(([code, label]) => (
+                        <label key={code} className="flex items-center gap-2">
+                          <input className="size-4" type="radio" name={prefix + ".discount"} value={code}
+                            checked={code === (guest.isSeniorCitizen ? "senior" : guest.pwd ? "pwd" : "none")}
+                            onChange={() => updateGuest(guest.clientId, { isSeniorCitizen: code === "senior", pwd: code === "pwd" })} />
+                          {label}
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                  {guest.isSeniorCitizen && <input type="hidden" name={prefix + ".isSeniorCitizen"} value="on" />}
+                  {guest.pwd && <input type="hidden" name={prefix + ".pwd"} value="on" />}
+                  {guest.pwd && (
+                    <div className="grid gap-4 rounded-xl border p-4 md:col-span-2 md:grid-cols-2">
+                      <Field id={prefix + ".pwdIdNumber"} name={prefix + ".pwdIdNumber"} label="PWD ID number"
+                        maxLength={100} required value={guest.pwdIdNumber}
+                        onChange={e => updateGuest(guest.clientId, { pwdIdNumber: e.target.value })} />
+                      <ExpiryField field={prefix + ".pwdExpiresOn"} label="PWD ID valid through" day={currentDay}
+                        value={guest.pwdExpiresOn} onChange={value => updateGuest(guest.clientId, { pwdExpiresOn: value })} />
+                      <label className="flex items-center gap-2 md:col-span-2">
+                        <input key={JSON.stringify([identityKey(guest), guest.pwdIdNumber, guest.pwdExpiresOn])} required
+                          type="checkbox" name={prefix + ".pwdVerified"} className="size-4" />
+                        I verified this guest’s PWD ID and eligibility.
+                      </label>
+                    </div>
+                  )}
 
                   {guest.isSeniorCitizen && (senior ? (
                     <RetainedId side="senior" saved={senior} prefix={prefix} choice={guest.choice}
@@ -638,12 +626,14 @@ export function NewCheckInForm({
                     <div className="space-y-4 rounded-xl border p-4 md:col-span-2">
                       <input type="hidden" name={prefix + ".seniorUploadSessionToken"} value={guest.seniorUpload.token} />
                       <RefreshNotice saved={guest.choice?.senior} day={currentDay} now={now} />
-                      <Field id={prefix + ".seniorCitizenIdNumber"} name={prefix + ".seniorCitizenIdNumber"}
-                        label="Senior Citizen ID number" value={guest.seniorCitizenIdNumber}
-                        onChange={e => updateGuest(guest.clientId, { seniorCitizenIdNumber: e.target.value })} required />
-                      <ExpiryField field={prefix + ".seniorCitizenIdExpiresOn"} label="Senior Citizen ID valid through"
-                        value={guest.seniorCitizenIdExpiresOn} day={currentDay}
-                        onChange={value => updateGuest(guest.clientId, { seniorCitizenIdExpiresOn: value })} />
+                      <div className="grid gap-4 md:grid-cols-2">
+                        <Field id={prefix + ".seniorCitizenIdNumber"} name={prefix + ".seniorCitizenIdNumber"}
+                          label="Senior Citizen ID number" value={guest.seniorCitizenIdNumber}
+                          onChange={e => updateGuest(guest.clientId, { seniorCitizenIdNumber: e.target.value })} required />
+                        <ExpiryField field={prefix + ".seniorCitizenIdExpiresOn"} label="Senior Citizen ID valid through"
+                          value={guest.seniorCitizenIdExpiresOn} day={currentDay}
+                          onChange={value => updateGuest(guest.clientId, { seniorCitizenIdExpiresOn: value })} />
+                      </div>
 
                       <IdUploadQrSection
                         documentKind="senior"
@@ -651,7 +641,7 @@ export function NewCheckInForm({
                         title={`Upload Guest ${
                           index + 1
                         } Senior Citizen ID`}
-                        description="Upload the front and back of this guest's Senior Citizen ID."
+                        description="Upload a photo of the front of this guest's Senior Citizen ID."
                         upload={
                           guest.seniorUpload
                         }
@@ -697,15 +687,15 @@ export function NewCheckInForm({
                 }))} />
             )}
 
-            {!booking && <label className="flex items-start gap-2">
+            <label className="flex items-start gap-2">
               <input type="checkbox" name="walkInDiscount" className="mt-0.5 size-4 shrink-0"
                 checked={walkIn} onChange={e => setWalkIn(e.target.checked)} />
-              <span>Apply the direct walk-in rate (10% off)
+              <span>Apply the direct rate (10% off)
                 <span className="block text-xs text-muted-foreground">
-                  Applies to the full room or bed charge for all guests. Use only on full listed rates.
+                  Select only for walk-ins or direct reservations at the full listed rate. Leave unchecked for Booking.com, Agoda, and other travel sites.
                 </span>
               </span>
-            </label>}
+            </label>
             {quote && <div className="space-y-2 rounded-lg bg-muted p-3">
               <input type="hidden" name="quotedAmount" value={quote.amount} />
               <h3 className="font-medium">Room estimate · VAT included</h3>
@@ -720,9 +710,10 @@ export function NewCheckInForm({
             {!departure && <p className="text-sm text-muted-foreground">
               Choose a check-out date to verify availability for the entire stay.
             </p>}
+            {requiredFieldError && <p role="alert" className="text-sm text-destructive">{requiredFieldError}</p>}
             {invalidDocuments.length > 0 ? (
               <div role="alert" className="text-sm text-destructive">
-                Generate a new QR code and upload both sides again for
+                Generate a new QR code and upload a new front photo for
                 <ul className="list-inside list-disc">
                   {invalidDocuments.map(({ label }) => (
                     <li key={label}>{label}</li>
@@ -730,10 +721,10 @@ export function NewCheckInForm({
                 </ul>
               </div>
             ) : documents.some(({ upload }) => upload.needsReview) ? (
-              <p role="alert" className="text-sm text-primary">Confirm the ID photos for the edited guest details.</p>
+              <p role="alert" className="text-sm text-primary">Confirm the ID photo for the edited guest details.</p>
             ) : !documentsReady && (
               <p className="text-sm text-muted-foreground">
-                Upload both sides of each ID that has no valid photos on file.
+                Upload the front of each ID that has no valid photo on file.
               </p>
             )}
 
@@ -756,8 +747,7 @@ function ExpiryField({ field, label, day, value, onChange }: {
 }) {
   return (
     <div>
-      <Field type="date" id={field} name={field} label={label} min={day} required
-        value={value} onChange={e => onChange(e.target.value)} />
+      <DateField name={field} label={label} today={day} first={day} required compact value={value} onChange={onChange} />
       {value && value < day && <p role="alert" className="mt-1 text-sm text-destructive">
         This ID has expired. Use a valid replacement.
       </p>}
@@ -769,18 +759,20 @@ function RetainedId({ saved, side, prefix, choice, onReplace }: {
   saved: SavedId; side: Side; prefix: string; choice?: GuestChoice; onReplace: () => void;
 }) {
   const primary = side === "primary";
+  const expiryField = primary ? ".primaryIdExpiresOn" : ".seniorCitizenIdExpiresOn";
+  const label = primary ? "Primary ID" : "Senior Citizen ID";
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted p-4 md:col-span-2">
       <input type="hidden" name={prefix + (primary ? ".reusePrimary" : ".reuseSenior")} value="yes" />
-      <input type="hidden" name={prefix + (primary ? ".primaryIdExpiresOn" : ".seniorCitizenIdExpiresOn")} value={saved.expiresOn!} />
+      <input type="hidden" name={prefix + expiryField} value={saved.expiresOn!} />
       {primary && <input type="hidden" name={prefix + ".primaryIdType"} value={saved.type!} />}
       <div>
-        <p className="font-semibold text-primary">{primary ? "Primary ID" : "Senior Citizen ID"} · Photos on file</p>
+        <p className="font-semibold text-primary">{label} · Front photo on file</p>
         <p>{saved.type?.replaceAll("_", " ")} {saved.maskedNumber} · Valid through {saved.expiresOn}</p>
-        <p className="text-sm text-muted-foreground">Using saved photos. No new upload needed.</p>
+        <p className="text-sm text-muted-foreground">Using the saved front photo.</p>
       </div>
       {choice?.grant && <IdViewer guest={choice.id} documentKind={side} context={{ kind: "selection", ...choice.grant }} />}
-      <Button type="button" variant="outline" onClick={onReplace}>Use new ID or photos</Button>
+      <Button type="button" variant="outline" onClick={onReplace}>Use new ID or photo</Button>
     </div>
   );
 }
@@ -789,7 +781,7 @@ function RefreshNotice({ saved, day, now }: { saved?: SavedId | null; day: strin
   if (!saved) return null;
   const reason = saved.reason || (saved.expiresOn && saved.expiresOn < day ? "The saved ID has expired." :
     saved.deadline <= now ? "The photo retention period has ended." : null);
-  return reason ? <p role="alert" className="text-sm text-primary">{reason} To continue with new photos, enter the ID details and upload both sides.</p> : null;
+  return reason ? <p role="alert" className="text-sm text-primary">{reason} To continue with new photos, enter the ID details and upload the front.</p> : null;
 }
 
 function Field({
@@ -1003,16 +995,15 @@ function IdUploadQrSection({
           apply({
             problem: result.state,
             frontVersion: "",
-            backVersion: "",
           });
           return;
         }
 
         if (result.state === "ok") {
           setNotice("");
-          const { front, back } = result;
-          if (front !== upload.frontVersion || back !== upload.backVersion) {
-            apply({ frontVersion: front, backVersion: back });
+          const { front } = result;
+          if (front !== upload.frontVersion) {
+            apply({ frontVersion: front });
           }
         } else {
           setNotice(result.state === "access" ? signInAgain : retry);
@@ -1030,7 +1021,7 @@ function IdUploadQrSection({
       window.clearTimeout(timer);
     };
   }, [upload.token, upload.deadline, upload.isCreating, problem,
-      upload.frontVersion, upload.backVersion]);
+      upload.frontVersion]);
 
   return (
     <div className="space-y-4 rounded-xl border p-4">
@@ -1048,7 +1039,7 @@ function IdUploadQrSection({
       {problem && (
         <p className="text-sm text-destructive">
           {problem === "expired" ? "QR code expired." : "Upload session not found."}
-          {" "}Generate a new code and upload both sides again.
+          {" "}Generate a new code and upload the front again.
         </p>
       )}
 
@@ -1068,25 +1059,25 @@ function IdUploadQrSection({
             Complete registration within {Math.floor(seconds / 60)}:
             {String(seconds % 60).padStart(2, "0")}
           </p>
-          {!(upload.frontVersion && upload.backVersion) && <UploadCode url={uploadUrl} />}
+          {!upload.frontVersion && <UploadCode url={uploadUrl} />}
 
-          {upload.frontVersion && upload.backVersion ?
+          {upload.frontVersion ?
             <div className="flex flex-wrap items-center gap-3">
-              <p className="text-sm font-medium text-primary">Both sides received</p>
-              <UploadPreview key={[upload.token, upload.frontVersion, upload.backVersion].join("/")}
+              <p className="text-sm font-medium text-primary">Front photo received</p>
+              <UploadPreview key={[upload.token, upload.frontVersion].join("/")}
                 token={upload.token} documentKind={documentKind} />
               <details className="w-full space-y-2">
                 <summary className="cursor-pointer text-sm text-primary">Show upload QR code</summary>
                 <UploadCode url={uploadUrl} />
               </details>
               {upload.needsReview && <div className="w-full space-y-2 text-sm">
-                <p>Guest details changed. Check that both photos still match this guest.</p>
+                <p>Guest details changed. Check that the photo still matches this guest.</p>
                 <Button type="button" variant="outline" onClick={() => onPatch({ needsReview: false })}>
-                  Confirm photos match
+                  Confirm photo matches
                 </Button>
               </div>}
             </div> :
-            <p className="text-sm text-muted-foreground">Waiting for front and back photos…</p>}
+            <p className="text-sm text-muted-foreground">Waiting for the front photo…</p>}
 
           <Button
             type="button"

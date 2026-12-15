@@ -1,5 +1,7 @@
 # Golden Sky Wave reservations
 
+Select **Direct**, **Booking.com**, or **Agoda** when entering a reservation. For a booking site, enter its booking reference. The reservation shows the source and the staff account that first entered it. Older bookings can show **Source not recorded** until staff verify the source. The reservation history records subsequent edits, and **Stay Details** shows who recorded the check-in and when.
+
 Development release for the front desk. The current Rooms screen reports physical occupancy. A reservation promises capacity for particular nights. Keep those two views separate.
 
 ## Local setup
@@ -14,11 +16,11 @@ The application package is in `frontend/src`. Use Yarn there. The database must 
 
 ## Returning guests and ID validity
 
-Apply the [ID validity migration](../prisma/migrations/20261212103000_id_validity/migration.sql) before using the updated check-in and profile screens. The date on each document is valid through that calendar day in Cebu. New captures require the number, expiry date and both photos. Existing records without an expiry date need one refresh. Never infer document expiry from the photo retention date.
+Apply the [ID validity migration](../prisma/migrations/20261212103000_id_validity/migration.sql) before using the updated check-in and profile screens. The date on each document is valid through that calendar day in Cebu. Primary and Senior Citizen ID capture requires the number, expiry date, and a front photo. A PWD discount requires the card number, expiry date, and staff verification. Existing records without an expiry date need one refresh. Never infer document expiry from the photo retention date.
 
-After reception selects a profile, each eligible document reuses its original photo pair and deadline. The server checks both objects in R2. If the guest replaced a still-valid document, choose **Use new ID or photos**. A senior discount still requires selecting eligibility. Replacing only one ID leaves the other ID's retention unchanged.
+After reception selects a profile, each eligible document reuses its saved front photo and original deadline. The server checks that object in R2. If the guest replaced a still-valid document, choose **Use new ID or photos**. A senior discount still requires selecting eligibility. Replacing only one ID leaves the other ID's retention unchanged.
 
-The reuse deadline starts at upload session creation and uses `ID_IMAGE_RETENTION_MONTHS` (default 12, maximum 12). Earlier expiry prevents reuse but does not change the photo deadline. Physical deletion is a separate storage operation. Verify the R2 lifecycle policy for `guest-ids/sessions/`, including abandoned uploads, before relying on a one-year deletion guarantee. The application does not modify bucket policies or purge objects.
+The reuse deadline starts at upload session creation and uses `ID_IMAGE_RETENTION_MONTHS` (default 12, maximum 12). Earlier expiry prevents reuse but does not change the photo deadline. The [scheduled ID photo cleanup](id-photo-cleanup.md) removes photos after their retention deadline and clears abandoned uploads. Set up and verify the schedule on the hosted PMS before handling real documents.
 
 ## Booking rules
 

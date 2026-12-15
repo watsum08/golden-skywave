@@ -1,5 +1,5 @@
 type UploadStatus =
-  | { state: "ok"; front: string; back: string }
+  | { state: "ok"; front: string }
   | { state: "expired" | "missing" | "access" | "retry" };
 
 // A dev server or proxy can also return an HTML 404. Only the upload API
@@ -10,8 +10,8 @@ export async function readUploadStatus(response: Response): Promise<UploadStatus
   const result = await response.json().catch(() => null);
   if (response.status === 404 && result?.code === "UPLOAD_MISSING") return { state: "missing" };
   if (response.status === 410 && result?.code === "UPLOAD_EXPIRED") return { state: "expired" };
-  if (response.ok && typeof result?.front === "string" && typeof result.back === "string") {
-    return { state: "ok", front: result.front, back: result.back };
+  if (response.ok && typeof result?.front === "string") {
+    return { state: "ok", front: result.front };
   }
   return { state: "retry" };
 }

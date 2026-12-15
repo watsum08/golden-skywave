@@ -1,7 +1,10 @@
 import Link from "@/components/layout/link";
 import { notFound } from "next/navigation";
+import { StaffAccount, staffAccountSelect } from "@/components/layout/staff-account";
+import { sourceLabel } from "@/lib/reservations/sources";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { Button } from "@/components/ui/button";
+import { NationalityLabel } from "@/components/ui/nationality-label";
 import { prisma } from "@/lib/prisma";
 import { requireBookingPage } from "@/lib/reservations/access";
 import { iso, pesos, today } from "@/lib/reservations/calendar";
@@ -15,6 +18,7 @@ export default async function ReservationDetail({ params }: { params: Promise<{ 
     where: { id },
     include: {
       ...allocation,
+      createdBy: { select: staffAccountSelect },
       events: {
         orderBy: { version: "desc" },
         include: { actor: { select: { firstName: true, lastName: true } } },
@@ -37,11 +41,17 @@ export default async function ReservationDetail({ params }: { params: Promise<{ 
           </div>
           {next && <Button asChild><Link href={next.href}>{next.label}</Link></Button>}
         </div>
-        <div className="grid gap-4 rounded-xl border bg-card p-5 sm:grid-cols-3">
+        <div className="grid gap-4 rounded-xl border bg-card p-5 sm:grid-cols-2 xl:grid-cols-4">
           <div><h2 className="font-semibold">{leadFirstName} {leadLastName}</h2>
+            {b.leadNationality && <p><NationalityLabel value={b.leadNationality} /></p>}
             <p>{b.phone}</p><p className="break-all">{b.email}</p></div>
           <div><h2 className="font-semibold">Room {b.room.roomNumber} · {b.room.name || b.room.type}</h2>
             <p>{arrival} to {departure}</p><p>Guests · {guestCount}</p></div>
+          <div className="min-w-0">
+            <h2 className="font-semibold">{sourceLabel(b.source)}</h2>
+            {b.externalReference && <p className="break-all">Booking reference {b.externalReference}</p>}
+            <p className="mt-1 text-sm text-muted-foreground">Entered by <StaffAccount account={b.createdBy} /></p>
+          </div>
           <div><h2 className="font-semibold">Quoted subtotal · {pesos(subtotal)}</h2>
             <p>{pesos(b.nightlyRate.toString())} per {b.room.type === "DORM" ? "bed per " : ""}night</p></div>
         </div>
@@ -53,7 +63,9 @@ export default async function ReservationDetail({ params }: { params: Promise<{ 
               <summary className="cursor-pointer font-semibold text-primary">Amend reservation</summary>
               <div className="mt-4"><BookingForm requestId={b.requestId} today={iso(day)} initial={{
                 id, version, arrival, departure, guestCount, roomId, leadFirstName, leadLastName,
+                leadNationality: b.leadNationality,
                 phone: b.phone ?? "", email: b.email ?? "", subtotal,
+                source: b.source, externalReference: b.externalReference,
               }} /></div>
             </details>
             <details className="rounded-xl border p-4">

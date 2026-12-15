@@ -51,6 +51,8 @@ enum PaymentMethod {
   CASH
   CREDIT_CARD
   GCASH
+  BOOKING_COM_PREPAID
+  AGODA_PREPAID
 }
 
 enum PaymentStatus {
@@ -82,6 +84,12 @@ model User {
   checkInsCreated  CheckIn[] @relation("CheckInCreatedBy")
   checkInsUpdated  CheckIn[] @relation("CheckInUpdatedBy")
   paymentsReceived Payment[] @relation("PaymentReceivedBy")
+  paymentCorrections PaymentCorrection[]
+  cashierShiftsOpened CashierShift[] @relation("CashierOpenedBy")
+  cashierShiftsClosed CashierShift[] @relation("CashierClosedBy")
+  cashierMovements CashierMovement[]
+  cashierShiftReviews CashierShiftReview[]
+  authoredNotes StaffNote[]
   depositsTaken LockerDeposit[] @relation("DepositTaken")
   depositsClosed LockerDeposit[] @relation("DepositClosed")
   folioLines FolioLine[]
@@ -103,6 +111,24 @@ model StaffSession {
   @@index([expiresAt])
 }
 
+model StaffNote {
+  id String @id @db.Uuid
+  body String @db.VarChar(1500)
+  authorId String
+  author User @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now())
+  checkInId String?
+  checkIn CheckIn? @relation(fields: [checkInId], references: [id], onDelete: Restrict)
+  guestId String?
+  guest Guest? @relation(fields: [guestId], references: [id], onDelete: Restrict)
+  roomId String?
+  room Room? @relation(fields: [roomId], references: [id], onDelete: Restrict)
+
+  @@index([checkInId, createdAt, id])
+  @@index([guestId, createdAt, id])
+  @@index([roomId, createdAt, id])
+}
+
 model StaffEvent {
   id String @id @default(cuid())
   actorId String?
@@ -117,6 +143,7 @@ model StaffEvent {
 }
 
 model Guest {
+  internalNotes StaffNote[]
   id String @id @default(cuid())
 
   firstName  String
@@ -144,11 +171,18 @@ model Guest {
   seniorCitizenIdFrontFileKey String?
   seniorCitizenIdBackFileKey  String?
   seniorCitizenVerifiedAt     DateTime?
+  pwdIdNumber                 String?
+  pwdExpiresOn                DateTime? @db.Date
+  pwdVerifiedAt               DateTime?
 
   primaryIdExpiresOn         DateTime? @db.Date
   seniorCitizenIdExpiresOn   DateTime? @db.Date
   seniorIdImagesRetainUntil  DateTime?
   seniorIdImagesDeletedAt    DateTime?
+  pwdIdFrontFileKey          String?
+  pwdIdBackFileKey           String?
+  pwdIdImagesRetainUntil     DateTime?
+  pwdIdImagesDeletedAt       DateTime?
 
   // Primary ID photos only. Reuse never changes their original deadline.
   idImagesRetainUntil DateTime?
@@ -164,6 +198,7 @@ model Guest {
 }
 
 model Room {
+  internalNotes StaffNote[]
   id String @id @default(cuid())
 
   roomNumber String   @unique
@@ -189,6 +224,7 @@ model Room {
 }
 
 model CheckIn {
+  internalNotes StaffNote[]
   id String @id @default(cuid())
 
   roomId String
@@ -271,6 +307,10 @@ model CheckInGuest {
   seniorCitizenIdExpiresOn   DateTime? @db.Date
   seniorIdImagesRetainUntil  DateTime?
   seniorIdImagesDeletedAt    DateTime?
+  pwdIdFrontFileKey          String?
+  pwdIdBackFileKey           String?
+  pwdIdImagesRetainUntil     DateTime?
+  pwdIdImagesDeletedAt       DateTime?
 
   // Primary ID photos only. Reuse never changes their original deadline.
   idImagesRetainUntil DateTime?
@@ -345,11 +385,80 @@ model Payment {
   paidAt           DateTime  @default(now())
   receiptEmailedAt DateTime?
   folioLines FolioLine[]
+  correction PaymentCorrection?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([checkInId, paidAt])
+}
+
+enum CashierMovementKind {
+  PAYMENT
+  REFUND
+  VOID
+  DEPOSIT_TAKEN
+  DEPOSIT_RETURNED
+  DEPOSIT_FORFEITED
+}
+
+model CashierShift {
+  id String @id @default(cuid())
+  openingCash Decimal @db.Decimal(10, 2)
+  openedAt DateTime @default(now())
+  openedById String
+  openedBy User @relation("CashierOpenedBy", fields: [openedById], references: [id], onDelete: Restrict)
+  version Int @default(0)
+  closedAt DateTime?
+  closedById String?
+  closedBy User? @relation("CashierClosedBy", fields: [closedById], references: [id], onDelete: Restrict)
+  expectedCash Decimal? @db.Decimal(14, 2)
+  countedCash Decimal? @db.Decimal(10, 2)
+  variance Decimal? @db.Decimal(14, 2)
+  varianceReason String? @db.VarChar(250)
+  movements CashierMovement[]
+  review CashierShiftReview?
+
+  @@index([openedAt])
+}
+
+model CashierShiftReview {
+  shiftId String @id
+  shift CashierShift @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  reviewedById String
+  reviewedBy User @relation(fields: [reviewedById], references: [id], onDelete: Restrict)
+  reviewedAt DateTime @default(now())
+  note String @db.VarChar(500)
+}
+
+model CashierMovement {
+  id String @id @default(cuid())
+  shiftId String
+  shift CashierShift @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+  actorId String
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  kind CashierMovementKind
+  method PaymentMethod
+  amount Decimal @db.Decimal(10, 2)
+  sourceId String
+  recordedAt DateTime @default(now())
+
+  @@unique([kind, sourceId])
+  @@index([shiftId, recordedAt])
+}
+
+model PaymentCorrection {
+  paymentId String @id
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  correctedById String
+  correctedBy User @relation(fields: [correctedById], references: [id], onDelete: Restrict)
+  kind PaymentStatus
+  reason String @db.VarChar(250)
+  refundReference String? @db.VarChar(128)
+  originalLineIds String[]
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 model LockerDeposit {
@@ -428,6 +537,12 @@ enum ReservationStatus {
   NO_SHOW
 }
 
+enum ReservationSource {
+  DIRECT
+  BOOKING_COM
+  AGODA
+}
+
 model Reservation {
   id               String            @id @default(cuid())
   confirmationCode String            @unique
@@ -442,9 +557,12 @@ model Reservation {
   guestCount       Int
   leadFirstName    String
   leadLastName     String
+  leadNationality  String?           @db.VarChar(100)
   phone            String?
   email            String?
   nightlyRate      Decimal           @db.Decimal(10, 2)
+  source           ReservationSource?
+  externalReference String?         @db.VarChar(128)
   createdById      String
   createdBy        User              @relation(fields: [createdById], references: [id], onDelete: Restrict)
   createdAt        DateTime          @default(now())
@@ -469,4 +587,16 @@ model ReservationEvent {
   createdAt     DateTime          @default(now())
 
   @@unique([reservationId, version])
+}
+
+model AiosellSandboxReservation {
+  hotelCode   String   @db.VarChar(160)
+  channel     String   @db.VarChar(160)
+  bookingId   String   @db.VarChar(160)
+  action      String   @db.VarChar(6)
+  snapshot    Json?
+  fingerprint String? @db.VarChar(64)
+  updatedAt   DateTime @updatedAt
+
+  @@id([hotelCode, channel, bookingId])
 }

@@ -24,11 +24,6 @@ export function money(value: number) {
   return Math.floor(value / 100) + "." + String(value % 100).padStart(2, "0");
 }
 
-// Reservations quote accommodation before any guest IDs have been verified.
-export function reservationQuote(rate: string, units: number, nights: number, directDiscount: boolean) {
-  return priceCharge({ rate, quantity: units * nights, taxMode: "INCLUSIVE", walkIn: directDiscount });
-}
-
 // Integer centavos, rounded half up at each posted line. Allocate any
 // rounding difference to the last share, so all parts reconcile exactly.
 function share(value: number, numerator: number, denominator: number) {

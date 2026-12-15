@@ -2,12 +2,16 @@ import Link from "@/components/layout/link";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { guestRooms } from "@/lib/rooms";
+import { StaffAccount, staffAccountSelect } from "@/components/layout/staff-account";
+import { reservationSources, sourceLabel } from "@/lib/reservations/sources";
 import { PageContainer } from "@/components/layout/PageContainer";
 import Form from "next/form";
 import { SubmitButton } from "@/components/ui/submit-button";
+import { DateField } from "@/components/ui/date-field";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { requireBookingPage } from "@/lib/reservations/access";
+import { supervisors } from "@/lib/staff-roles";
 import { dateOnly, iso, pesos, today } from "@/lib/reservations/calendar";
 import { allocation, summarize } from "./summary";
 
@@ -17,7 +21,7 @@ const statuses = ["CONFIRMED", "PENDING_PAYMENT", "CHECKED_IN", "CHECKED_OUT", "
 export default async function Reservations({ searchParams }: {
   searchParams: Promise<Record<string, string | undefined>>;
 }) {
-  await requireBookingPage();
+  const actor = await requireBookingPage();
   const raw = await searchParams;
   const params = Object.fromEntries(Object.entries(raw).filter(([, v]) => typeof v === "string"));
   const view = params.view && Object.hasOwn(views, params.view) ? params.view : "today";
@@ -42,6 +46,9 @@ export default async function Reservations({ searchParams }: {
     invalid = !!params.from && !!params.to && params.to < params.from;
   } catch { invalid = true; }
   where.AND = and;
+  const channel = typeof params.source === "string" ? params.source : "";
+  if (channel === "DIRECT" || channel === "BOOKING_COM" || channel === "AGODA") where.source = channel;
+  if (channel === "UNKNOWN") where.source = null;
   const [rooms, bookings] = await Promise.all([
     prisma.room.findMany({
       where: guestRooms,
@@ -52,6 +59,7 @@ export default async function Reservations({ searchParams }: {
       select: {
         ...allocation, id: true, confirmationCode: true, arrival: true, departure: true,
         leadFirstName: true, leadLastName: true, guestCount: true, status: true, nightlyRate: true,
+        source: true, createdBy: { select: staffAccountSelect },
       },
       orderBy: [{ arrival: "asc" }, { room: { roomNumber: "asc" } }, { id: "asc" }],
     }),
@@ -66,7 +74,10 @@ export default async function Reservations({ searchParams }: {
             <h1 className="text-3xl font-bold">Reservations</h1>
             <p className="text-sm text-muted-foreground">Property date {iso(day)} · Cebu</p>
           </div>
-          <Button asChild><Link href="/reservations/new">Reserve</Link></Button>
+          <div className="flex flex-wrap gap-2">
+            {supervisors.includes(actor.level) && <Button asChild variant="outline"><Link href="/reservations/channels">Channel calendar</Link></Button>}
+            <Button asChild><Link href="/reservations/new">Reserve</Link></Button>
+          </div>
         </div>
         <nav className="flex flex-wrap gap-2" aria-label="Reservation lists">
           {Object.entries(views).map(([id, label]) => (
@@ -75,11 +86,11 @@ export default async function Reservations({ searchParams }: {
             </Button>
           ))}
         </nav>
-        <Form action="/reservations" key={JSON.stringify(params)} className="grid items-end gap-3 rounded-xl border bg-card p-4 text-sm sm:grid-cols-2 xl:grid-cols-[2fr_repeat(4,1fr)_auto]">
+        <Form action="/reservations" key={JSON.stringify(params)} className="grid items-end gap-3 rounded-xl border bg-card p-4 text-sm sm:grid-cols-2 xl:grid-cols-[2fr_repeat(5,minmax(0,1fr))_auto]">
           <input type="hidden" name="view" value={view} />
           <label>Search this list<Input name="q" defaultValue={query} placeholder="Guest or code" /></label>
-          <label>Arrival from<Input name="from" type="date" defaultValue={params.from} /></label>
-          <label>Arrival through<Input name="to" type="date" defaultValue={params.to} /></label>
+          <DateField name="from" label="Arrival from" today={iso(day)} defaultValue={params.from} clearable />
+          <DateField name="to" label="Arrival through" today={iso(day)} defaultValue={params.to} clearable />
           <label>Room<select name="room" defaultValue={params.room}>
             <option value="">All rooms</option>
             {rooms.map(r => <option key={r.id} value={r.id}>{r.roomNumber}{r.name && " · " + r.name}</option>)}
@@ -88,6 +99,13 @@ export default async function Reservations({ searchParams }: {
             <option value="">All statuses</option>
             {statuses.map(s => <option key={s} value={s}>{s.replaceAll("_", " ")}</option>)}
           </select></label>
+          <label>Booking source<select name="source" defaultValue={channel}>
+            <option value="">All sources</option>
+            {Object.entries(reservationSources).map(([value, label]) =>
+              <option key={value} value={value}>{label}</option>
+            )}
+            <option value="UNKNOWN">Source not recorded</option>
+          </select></label>
           <SubmitButton pendingLabel="Filtering…" variant="outline">Apply filters</SubmitButton>
         </Form>
         {invalid ? <p role="alert">Check the arrival date range.</p> : rows.length === 0 ?
@@ -95,7 +113,7 @@ export default async function Reservations({ searchParams }: {
           <div className="overflow-x-auto rounded-xl border bg-card">
             <table className="w-full whitespace-nowrap text-left text-sm">
               <thead className="bg-muted text-muted-foreground"><tr>
-                {["Lead guest", "Arrival / departure", "Room", "Guests", "Quote", "Status", "Next step"].map(h =>
+                {["Lead guest", "Arrival / departure", "Room", "Guests", "Source / entered by", "Quote", "Status", "Next step"].map(h =>
                   <th key={h} className="p-4 font-medium">{h}</th>)}
               </tr></thead>
               <tbody>{rows.map(({ b, subtotal, status, next, overdue, notReady }) => (
@@ -106,6 +124,10 @@ export default async function Reservations({ searchParams }: {
                   <td className="p-4">{iso(b.arrival)}<span className="block text-muted-foreground">{iso(b.departure)}</span></td>
                   <td className="p-4">{b.room.roomNumber} · {b.room.name || b.room.type}</td>
                   <td className="p-4">{b.guestCount}</td>
+                  <td className="p-4">
+                    <p className="font-medium">{sourceLabel(b.source)}</p>
+                    <div className="mt-1 text-xs text-muted-foreground"><StaffAccount account={b.createdBy} /></div>
+                  </td>
                   <td className="p-4">{pesos(subtotal)}</td>
                   <td className="p-4 text-xs">{status.replaceAll("_", " ")}
                     {overdue && <p className="text-primary">Overdue arrival</p>}

@@ -5,10 +5,10 @@ import { masked } from "./guests";
 
 export const documentFields = {
   primaryIdType: true, primaryIdNumber: true, primaryIdExpiresOn: true,
-  primaryIdFrontFileKey: true, primaryIdBackFileKey: true,
+  primaryIdFrontFileKey: true,
   idImagesRetainUntil: true, idImagesDeletedAt: true,
   seniorCitizenIdNumber: true, seniorCitizenIdExpiresOn: true,
-  seniorCitizenIdFrontFileKey: true, seniorCitizenIdBackFileKey: true,
+  seniorCitizenIdFrontFileKey: true,
   seniorIdImagesRetainUntil: true, seniorIdImagesDeletedAt: true,
   seniorCitizenVerifiedAt: true,
 } satisfies Prisma.GuestSelect;
@@ -31,12 +31,12 @@ export function retentionDeadline(start: Date, configured = process.env.ID_IMAGE
 export function documentFor(guest: Documents, side: Side) {
   return side === "primary" ? {
     type: guest.primaryIdType, number: guest.primaryIdNumber, expiry: guest.primaryIdExpiresOn,
-    front: guest.primaryIdFrontFileKey, back: guest.primaryIdBackFileKey,
+    front: guest.primaryIdFrontFileKey,
     until: guest.idImagesRetainUntil, deleted: guest.idImagesDeletedAt,
   } : {
     type: "SENIOR_CITIZEN_CARD" as const, number: guest.seniorCitizenIdNumber,
     expiry: guest.seniorCitizenIdExpiresOn, front: guest.seniorCitizenIdFrontFileKey,
-    back: guest.seniorCitizenIdBackFileKey, until: guest.seniorIdImagesRetainUntil,
+    until: guest.seniorIdImagesRetainUntil,
     deleted: guest.seniorIdImagesDeletedAt,
   };
 }
@@ -47,7 +47,7 @@ export function documentProblem(doc: Document, now = new Date()) {
   if (!doc.type || !doc.number?.trim()) return "No complete ID on file.";
   if (!doc.expiry) return "The previous ID has no recorded expiry date.";
   if (doc.expiry < today(now)) return "ID expired on " + iso(doc.expiry) + ". A valid replacement is required.";
-  if (doc.deleted || !doc.front || !doc.back || doc.front === doc.back) return "Saved photos are missing or deleted.";
+  if (doc.deleted || !doc.front) return "The saved front photo is missing or deleted.";
   if (!doc.until || doc.until <= now) return "The photo retention period has ended.";
   return null;
 }
@@ -64,15 +64,14 @@ export function matchesStayDocument(
   if (kind === "senior" && !entry.seniorDiscountEligible) return false;
   const snapshot = documentFor(entry, kind);
   return !documentProblem(current) && !documentProblem(snapshot) &&
-    snapshot.front === current.front && snapshot.back === current.back;
+    snapshot.front === current.front;
 }
 
-async function photosExist(front: string, back: string) {
+async function photoExists(front: string) {
   const { r2, R2_BUCKET_NAME } = await import("./r2");
   try {
-    const objects = await Promise.all([front, back].map(Key =>
-      r2.send(new HeadObjectCommand({ Bucket: R2_BUCKET_NAME, Key }))));
-    return objects.every(obj => (obj.ContentLength ?? 0) > 0);
+    const photo = await r2.send(new HeadObjectCommand({ Bucket: R2_BUCKET_NAME, Key: front }));
+    return (photo.ContentLength ?? 0) > 0;
   } catch (error) {
     if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404)
       return false;
@@ -80,11 +79,11 @@ async function photosExist(front: string, back: string) {
   }
 }
 
-export async function documentSummary(doc: Document, checkFiles = photosExist) {
+export async function documentSummary(doc: Document, checkFile = photoExists) {
   let reason = documentProblem(doc);
   if (!reason) {
     try {
-      if (!await checkFiles(doc.front!, doc.back!)) reason = "Saved photos are no longer available.";
+      if (!await checkFile(doc.front!)) reason = "The saved front photo is no longer available.";
     } catch (error) {
       if (!(error instanceof BookingError)) throw error;
       reason = error.message;
@@ -98,11 +97,11 @@ export async function documentSummary(doc: Document, checkFiles = photosExist) {
 
 export type SavedId = Awaited<ReturnType<typeof documentSummary>>;
 
-export function savedPair(guest: Documents, side: Side, number: string, expiry: Date, label: string) {
+export function savedFront(guest: Documents, side: Side, number: string, expiry: Date, label: string) {
   const doc = documentFor(guest, side);
   const reason = documentProblem(doc);
-  if (reason) throw new BookingError(label + ": " + reason + " Upload both sides again.");
+  if (reason) throw new BookingError(label + ": " + reason + " Upload the front again.");
   if (doc.number!.trim().toUpperCase() !== number || +doc.expiry! !== +expiry)
     throw new BookingError(label + " has changed. Review the saved profile or take new photos.");
-  return { idFrontFileKey: doc.front!, idBackFileKey: doc.back!, retainUntil: doc.until! };
+  return { idFrontFileKey: doc.front!, retainUntil: doc.until! };
 }

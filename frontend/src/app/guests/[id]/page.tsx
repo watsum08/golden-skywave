@@ -1,3 +1,4 @@
+import { paymentLabels } from "@/lib/payment-methods";
 import Link from "@/components/layout/link";
 import { notFound } from "next/navigation";
 import { Prisma } from "@prisma/client";
@@ -7,6 +8,9 @@ import { supervisors } from "@/lib/staff-roles";
 import { Button } from "@/components/ui/button";
 import { documentFields, documentFor, documentProblem, matchesStayDocument, stayDocumentFields, type Side } from "@/lib/id-documents";
 import { displayName, masked } from "@/lib/guests";
+import { NotesPanel } from "@/components/notes/notes-panel";
+import { loadStaffNotes } from "@/lib/staff-notes";
+import { NationalityLabel } from "@/components/ui/nationality-label";
 import { prisma } from "@/lib/prisma";
 import { requireBookingPage } from "@/lib/reservations/access";
 import { iso, pesos } from "@/lib/reservations/calendar";
@@ -14,9 +18,13 @@ import { iso, pesos } from "@/lib/reservations/calendar";
 const localDay = (value: Date) => value.toLocaleDateString("sv-SE", { timeZone: "Asia/Manila" });
 const label = (value: string) => value.replaceAll("_", " ").toLowerCase();
 
-export default async function GuestProfile({ params }: { params: Promise<{ id: string }> }) {
+export default async function GuestProfile({ params, searchParams }: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ notesPage?: string }>;
+}) {
   const actor = await requireBookingPage();
   const { id } = await params;
+  const { notesPage } = await searchParams;
   const guest = await prisma.guest.findUnique({
     where: { id },
     select: {
@@ -46,6 +54,7 @@ export default async function GuestProfile({ params }: { params: Promise<{ id: s
     },
   });
   if (!guest) notFound();
+  const staffNotes = await loadStaffNotes({ kind: "guest", id, page: notesPage });
   const visits = guest.checkInGuests.filter(({ checkIn }) =>
     checkIn.status === "CHECKED_IN" || checkIn.status === "CHECKED_OUT");
   const current = visits.filter(({ checkIn }) => checkIn.status === "CHECKED_IN");
@@ -65,7 +74,7 @@ export default async function GuestProfile({ params }: { params: Promise<{ id: s
           <div>
             <h1 className="text-3xl font-bold">{displayName(guest)}</h1>
             <p className="text-muted-foreground">
-              {guest.nationality || "Nationality not recorded"}{guest.isSeniorCitizen && " · Senior citizen"}
+              {<NationalityLabel value={guest.nationality} empty="Nationality not recorded" />}{guest.isSeniorCitizen && " · Senior citizen"}
               {visits.length > 1 && " · Returning guest"}
             </p>
           </div>
@@ -100,13 +109,15 @@ export default async function GuestProfile({ params }: { params: Promise<{ id: s
                   <p className="text-muted-foreground">{doc.deleted ? "Photos deleted " + localDay(doc.deleted)
                     : doc.until ? "Photo retention ends " + localDay(doc.until) : "Photo retention date unknown"}</p>
                   <p className={issue ? "text-primary" : "text-muted-foreground"}>
-                    {issue ? issue + " New photos required." : "Eligible for reuse if both photos are available at check-in."}
+                    {issue ? issue + " A new front photo is required." : "Eligible for reuse if the front photo is available at check-in."}
                   </p>
                 </div>
               );
             })}
           </section>
         </div>
+        <NotesPanel {...staffNotes} />
+
         <section className="rounded-xl border bg-card p-5">
           <h2 className="mb-3 text-lg font-semibold">Stay history</h2>
           {!guest.checkInGuests.length && <p className="text-muted-foreground">No stays recorded.</p>}
@@ -138,7 +149,7 @@ export default async function GuestProfile({ params }: { params: Promise<{ id: s
             <div key={payment.id} className="flex flex-wrap items-center justify-between gap-3 border-t py-3 text-sm">
               <div>
                 <p>{localDay(payment.paidAt)} · Room {room} · {isPrimaryGuest ? "Lead guest" : "Companion"}</p>
-                <p className="capitalize text-muted-foreground">{label(payment.method)} · {label(payment.status)}</p>
+                <p className="text-muted-foreground">{paymentLabels[payment.method]} · {label(payment.status)}</p>
               </div>
               <div className="text-right">
                 <p className="font-medium">{pesos(payment.amount.toString())}</p>

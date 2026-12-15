@@ -6,14 +6,14 @@ import { unavailable, markedPhoto } from "@/lib/id-view";
 export async function GET(request: Request, { params }: { params: Promise<{ token: string; side: string }> }) {
   const actor = await staffSession();
   const { token, side } = await params;
-  if (request.headers.get("x-pms-view") !== "1" || !actor || actor.mustChangePassword || !deskRoles.includes(actor.level) || !["front", "back"].includes(side)) {
+  if (request.headers.get("x-pms-view") !== "1" || !actor || actor.mustChangePassword || !deskRoles.includes(actor.level) || side !== "front") {
     await logEvent(prisma, actor?.id ?? null, "ID_UPLOAD_DENIED");
     return unavailable();
   }
   const upload = await prisma.idUploadSession.findUnique({
     where: { token, ownerId: actor.id, expiresAt: { gt: new Date() } },
   });
-  const key = side === "front" ? upload?.idFrontFileKey : upload?.idBackFileKey;
+  const key = upload?.idFrontFileKey;
   if (!upload || !key) {
     await logEvent(prisma, actor.id, "ID_UPLOAD_DENIED");
     return unavailable(404);

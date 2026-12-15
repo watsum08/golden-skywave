@@ -8,7 +8,7 @@ export function PrintReceiptButton() {
       type="button"
       onClick={() => window.print()}
     >
-      Print Receipt
+      Browser print
     </Button>
   );
 }

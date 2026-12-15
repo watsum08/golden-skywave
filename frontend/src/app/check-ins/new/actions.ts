@@ -11,7 +11,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
 import {
-  documentFields, documentFor, documentSummary, retentionDeadline, savedPair, type Documents,
+  documentFields, documentFor, documentSummary, retentionDeadline, savedFront, type Documents,
 } from "@/lib/id-documents";
 import { resolveGuest } from "@/lib/guests";
 import { activeBeds, bedInventory, openTasks, validateBeds } from "@/lib/housekeeping";
@@ -29,7 +29,6 @@ export type CreateCheckInState = {
 type CompleteUploadSession = {
   retainUntil: Date;
   idFrontFileKey: string;
-  idBackFileKey: string;
 };
 
 type ParsedGuest = {
@@ -150,7 +149,7 @@ async function prepareSavedIds(form: FormData, count: number) {
       const doc = documentFor(profile, side);
       const label = "Guest " + (i + 1) + " " + side + " ID";
       const info = await documentSummary(doc);
-      if (info.reason) throw new CheckInActionError(label + ": " + info.reason + " Upload both sides again.");
+      if (info.reason) throw new CheckInActionError(label + ": " + info.reason + " Upload the front again.");
       const field = prefix + (side === "primary" ? "primaryIdNumber" : "seniorCitizenIdNumber");
       if (form.has(field) || form.has(prefix + side + "UploadSessionToken"))
         throw new CheckInActionError(label + " cannot combine a new ID with saved photos.");
@@ -177,12 +176,13 @@ function parseGuests(formData: FormData, guestCount: number, saved: Map<number, 
     const pwd = formData.get(prefix + ".pwd") === "on";
     if (pwd && (isSeniorCitizen || formData.get(prefix + ".pwdVerified") !== "on"))
       throw new BookingError(label + " must have one verified discount only.");
+    const profile = saved.get(index);
     const pwdIdNumber = pwd ? getRequiredString(formData, prefix + ".pwdIdNumber").toUpperCase() : null;
     if (pwdIdNumber && (pwdIdNumber.length > 100 || guests.some(g => g.pwdIdNumber === pwdIdNumber)))
       throw new BookingError("Check each guest’s PWD ID number. It must be unique for this stay.");
     const reusePrimary = formData.get(prefix + ".reusePrimary") === "yes";
     const reuseSenior = isSeniorCitizen && formData.get(prefix + ".reuseSenior") === "yes";
-    const profile = saved.get(index);
+    const pwdExpiresOn = pwd ? validThrough(formData, prefix + ".pwdExpiresOn", label + " PWD ID") : null;
     guests.push({
       firstName: getRequiredString(
         formData,
@@ -220,7 +220,7 @@ function parseGuests(formData: FormData, guestCount: number, saved: Map<number, 
         ? null : getRequiredString(formData, prefix + ".primaryUploadSessionToken"),
       isSeniorCitizen,
       pwdIdNumber,
-      pwdExpiresOn: pwd ? validThrough(formData, prefix + ".pwdExpiresOn", label + " PWD ID") : null,
+      pwdExpiresOn,
       seniorCitizenIdNumber: !isSeniorCitizen ? null : reuseSenior
         ? profile!.seniorCitizenIdNumber!.trim().toUpperCase()
         : getRequiredString(formData, prefix + ".seniorCitizenIdNumber").toUpperCase(),
@@ -264,9 +264,7 @@ function parseGuests(formData: FormData, guestCount: number, saved: Map<number, 
 
     const tokens = [
       guest.primaryUploadSessionToken,
-      ...(guest.seniorUploadSessionToken
-        ? [guest.seniorUploadSessionToken]
-        : []),
+      guest.seniorUploadSessionToken,
     ];
 
     for (const token of tokens) {
@@ -298,7 +296,6 @@ async function getCompleteUploadSession(
       select: {
         createdAt: true,
         idFrontFileKey: true,
-        idBackFileKey: true,
         expiresAt: true,
       },
     });
@@ -315,16 +312,15 @@ async function getCompleteUploadSession(
     );
   }
 
-  if (!session.idFrontFileKey || !session.idBackFileKey) {
+  if (!session.idFrontFileKey) {
     throw new CheckInActionError(
-      `Upload both the front and back of ${label}.`,
+      `Upload the front photo of ${label}.`,
     );
   }
 
   return {
     retainUntil: retentionDeadline(session.createdAt),
     idFrontFileKey: session.idFrontFileKey,
-    idBackFileKey: session.idBackFileKey,
   };
 }
 
@@ -498,10 +494,10 @@ export async function createCheckInAction(
           if (stored && !existingGuest) throw new BookingError("A confirmed guest is required for saved IDs.");
           const primaryUpload = guest.primaryUploadSessionToken
             ? await getCompleteUploadSession(transaction, actorUserId, guest.primaryUploadSessionToken, guestLabel)
-            : savedPair(stored!, "primary", guest.primaryIdNumber, guest.primaryIdExpiresOn, guestLabel);
+            : savedFront(stored!, "primary", guest.primaryIdNumber, guest.primaryIdExpiresOn, guestLabel);
           const seniorUpload = !guest.isSeniorCitizen ? null : guest.seniorUploadSessionToken
             ? await getCompleteUploadSession(transaction, actorUserId, guest.seniorUploadSessionToken, guestLabel + " (senior)")
-            : savedPair(stored!, "senior", guest.seniorCitizenIdNumber!, guest.seniorCitizenIdExpiresOn!, guestLabel + " (senior)");
+            : savedFront(stored!, "senior", guest.seniorCitizenIdNumber!, guest.seniorCitizenIdExpiresOn!, guestLabel + " (senior)");
 
           if (guest.primaryUploadSessionToken) consumedTokens.push(guest.primaryUploadSessionToken);
           if (guest.seniorUploadSessionToken) consumedTokens.push(guest.seniorUploadSessionToken);
@@ -512,7 +508,7 @@ export async function createCheckInAction(
             primaryIdNumber: guest.primaryIdNumber,
             primaryIdExpiresOn: guest.primaryIdExpiresOn,
             primaryIdFrontFileKey: primaryUpload.idFrontFileKey,
-            primaryIdBackFileKey: primaryUpload.idBackFileKey,
+            ...(guest.primaryUploadSessionToken && { primaryIdBackFileKey: null }),
             idImagesRetainUntil: primaryUpload.retainUntil,
             idImagesDeletedAt: null,
           };
@@ -520,7 +516,7 @@ export async function createCheckInAction(
             seniorCitizenIdNumber: guest.seniorCitizenIdNumber,
             seniorCitizenIdExpiresOn: guest.seniorCitizenIdExpiresOn,
             seniorCitizenIdFrontFileKey: seniorUpload.idFrontFileKey,
-            seniorCitizenIdBackFileKey: seniorUpload.idBackFileKey,
+            ...(guest.seniorUploadSessionToken && { seniorCitizenIdBackFileKey: null }),
             seniorIdImagesRetainUntil: seniorUpload.retainUntil,
             seniorIdImagesDeletedAt: null,
             seniorCitizenVerifiedAt: guest.seniorUploadSessionToken ? verifiedAt : stored!.seniorCitizenVerifiedAt,
@@ -556,7 +552,6 @@ export async function createCheckInAction(
 
         const dorm = room.type === RoomType.DORM;
         const walkIn = formData.get("walkInDiscount") === "on";
-        if (booking && walkIn) throw new BookingError("Walk-in discounts cannot be applied to reservations.");
         const line = priceCharge({
           rate: roomRatePerNight.toFixed(2), quantity: totalNights * (dorm ? guests.length : 1),
           taxMode: "INCLUSIVE", guests: guests.length, seniors: seniorGuestCount,
@@ -631,7 +626,7 @@ export async function createCheckInAction(
         }
         await logEvent(transaction, actorUserId, "CHECK_IN_STARTED", checkIn.id);
         await logEvent(transaction, actorUserId, "FOLIO_OPENED", checkIn.id,
-          "Room charge PHP " + line.amount + " · " + (booking ? "Reservation" : walkIn ? "Discounted walk-in" : "Walk-in"));
+          "Room charge PHP " + line.amount + " · " + (booking ? "Reservation" : "Walk-in") + (walkIn ? " · 10% direct rate" : ""));
         return checkIn.id;
       },
     );

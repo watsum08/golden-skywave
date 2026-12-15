@@ -4,7 +4,9 @@ import {
 } from "@prisma/client";
 import { notFound, redirect } from "next/navigation";
 
+import Link from "@/components/layout/link";
 import { requireBookingPage } from "@/lib/reservations/access";
+import { canRecordOtaPrepayment } from "@/lib/payment-methods";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { Folio } from "@/components/check-ins/folio";
@@ -48,6 +50,7 @@ export default async function CheckInPaymentPage({
         seniorGuestCount: true,
         folioLines: folioQuery,
         finalAmount: true,
+        _count: { select: { payments: { where: { correction: { isNot: null } } } } },
 
         room: {
           select: {
@@ -94,6 +97,8 @@ export default async function CheckInPaymentPage({
 
 
   const balance = outstanding(checkIn.finalAmount, checkIn.payments);
+  const unpaidLines = checkIn.folioLines.filter(line => !line.paymentId);
+  const correctionCount = checkIn._count.payments;
   const pending = checkIn.status === CheckInStatus.PENDING_PAYMENT;
   const payable = (pending || checkIn.status === CheckInStatus.CHECKED_IN) && balance.gt(0);
   if (balance.isZero() && checkIn.payments[0]) {
@@ -105,6 +110,8 @@ export default async function CheckInPaymentPage({
       )}`,
     );
   }
+
+  const drawerOpen = payable && !!await prisma.cashierShift.findFirst({ where: { closedAt: null }, select: { id: true } });
 
   const primaryGuest =
     checkIn.guests.find(
@@ -214,10 +221,16 @@ export default async function CheckInPaymentPage({
           <h2 className="text-lg font-semibold">Guest folio</h2>
           <Folio lines={checkIn.folioLines} />
         </section>
+        {payable && !drawerOpen && <p className="rounded-lg border p-4 text-sm">
+          <Link href="/cashier" className="font-medium text-primary underline">Open a cashier shift</Link> before collecting payment.
+        </p>}
         {payable && (
           <PaymentForm
-            pending={pending}
-            expectedLines={chargeIds(checkIn.folioLines.filter(line => !line.paymentId))}
+            pending={pending} drawerOpen={drawerOpen}
+            expectedLines={chargeIds(unpaidLines)}
+            correctionCount={correctionCount}
+            allowPrepaid={canRecordOtaPrepayment(checkIn.status, !!checkIn.reservationId,
+              checkIn.payments.length, correctionCount, unpaidLines)}
             reserved={!!checkIn.reservationId}
             checkInId={checkIn.id}
             totalAmount={balance.toFixed(2)}

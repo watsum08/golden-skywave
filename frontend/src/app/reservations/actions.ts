@@ -6,7 +6,9 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import { countryForNationality } from "@/lib/nationalities";
 import { logEvent } from "@/lib/staff";
+import { isOtaSource, sourceLabel } from "@/lib/reservations/sources";
 import { bookingActor } from "@/lib/reservations/access";
 import { BookingError, stayWindow, today, type Offer } from "@/lib/reservations/calendar";
 import {
@@ -18,7 +20,10 @@ const fields = z.object({
   requestId: z.uuid(), roomId: text, arrival: text, departure: text,
   guestCount: z.coerce.number().int().positive(), rate: text, subtotal: text,
   leadFirstName: text, leadLastName: text,
+  source: z.enum(["DIRECT", "BOOKING_COM", "AGODA", ""]).optional(),
+  externalReference: z.string().trim().max(128).optional(),
   phone: z.string().trim().max(50), email: z.string().trim().toLowerCase().pipe(z.union([z.email(), z.literal("")])),
+  leadNationality: z.string().trim().max(100).optional(),
 });
 
 type Edit = { id: string; version: number };
@@ -63,8 +68,13 @@ export async function saveBooking(edit: Edit | undefined, _state: string, form: 
     if (!parsed.success) throw new BookingError("Check the guest name, email and required fields.");
     const data = parsed.data;
     if (!data.phone && !data.email) throw new BookingError("Enter a phone number or email.");
-    const { requestId, roomId, leadFirstName, leadLastName } = data;
-    const requestHash = createHash("sha256").update(JSON.stringify(data)).digest("hex");
+    const { requestId, roomId, leadFirstName, leadLastName, leadNationality } = data;
+    const country = countryForNationality(leadNationality);
+    if (leadNationality && !country) throw new BookingError("Choose a country for the lead guest's nationality.");
+    // Keep the original hash format for bookings submitted without a nationality.
+    const requestHash = createHash("sha256").update(JSON.stringify({
+      ...data, leadNationality: country?.name,
+    })).digest("hex");
     id = await inventoryTransaction(async tx => {
       if (!edit) {
         const existing = await tx.reservation.findUnique({ where: { requestId } });
@@ -79,27 +89,42 @@ export async function saveBooking(edit: Edit | undefined, _state: string, form: 
       await lockRooms(tx, prior ? [roomId, prior.roomId] : [roomId]);
       const current = edit && await lockBooking(tx, edit.id);
       if (current && edit) checkVersion(current, edit.version);
+      const source = data.source || (current ? current.source : null);
+      if (!current && !source) throw new BookingError("Choose a booking source.");
+      const externalReference = isOtaSource(source)
+        ? (data.source ? data.externalReference : current && current.externalReference) || null
+        : null;
+      if (isOtaSource(source) && !externalReference)
+        throw new BookingError("Enter the booking reference from " + sourceLabel(source) + ".");
       const [offer] = await availableOffers(tx, stay, current, roomId);
       if (!offer) throw new BookingError("No longer available for the full stay. Review the updated options.");
       if (offer.rate !== data.rate || offer.subtotal !== data.subtotal)
         throw new BookingError("The price changed. Review the new quote and confirm again.");
       const values = {
         ...stay, roomId, leadFirstName, leadLastName, phone: data.phone || null,
-        email: data.email || null, nightlyRate: new Prisma.Decimal(offer.rate),
+        leadNationality: leadNationality === undefined && current ? current.leadNationality : country?.name ?? null,
+        email: data.email || null, source, externalReference, nightlyRate: new Prisma.Decimal(offer.rate),
       };
       if (current) {
-        await changeBooking(tx, current, actorId, "CONFIRMED", "Reservation amended", values);
-        await logEvent(tx, actorId, "RESERVATION_AMENDED", current.id);
+        const sourceChanged = source !== current.source;
+        const referenceChanged = externalReference !== current.externalReference;
+        const reason = [
+          "Reservation amended",
+          ...(sourceChanged ? [sourceLabel(current.source) + " → " + sourceLabel(source)] : []),
+          ...(referenceChanged ? ["External booking reference updated"] : []),
+        ].join(" · ");
+        await changeBooking(tx, current, actorId, "CONFIRMED", reason, values);
+        await logEvent(tx, actorId, "RESERVATION_AMENDED", current.id, reason);
         return current.id;
       }
       const created = await tx.reservation.create({
         data: {
           ...values, requestId, requestHash, createdById: actorId,
           confirmationCode: "GSW-" + randomBytes(5).toString("hex").toUpperCase(),
-          events: { create: { actorId, version: 1, status: "CONFIRMED", reason: "Booking confirmed" } },
+          events: { create: { actorId, version: 1, status: "CONFIRMED", reason: "Booking confirmed · " + sourceLabel(source) } },
         },
       });
-      await logEvent(tx, actorId, "RESERVATION_CREATED", created.id);
+      await logEvent(tx, actorId, "RESERVATION_CREATED", created.id, sourceLabel(source));
       return created.id;
     }, !edit);
   } catch (error) {

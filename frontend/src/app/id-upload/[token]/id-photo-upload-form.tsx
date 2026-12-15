@@ -21,13 +21,13 @@ const uploadGuard = `
     button.disabled = value;
     label.hidden = value;
     spinner.hidden = !value;
-    if (value) button.setAttribute("aria-label", "Sending ID photos to reception");
+    if (value) button.setAttribute("aria-label", "Sending ID photo to reception");
     else button.removeAttribute("aria-label");
-    status.textContent = value ? "Sending ID photos to reception." : "";
+    status.textContent = value ? "Sending ID photo to reception." : "";
   }
 
   form.addEventListener("submit", (event) => {
-    // This event only fires once the browser has validated the required photos.
+    // This event only fires once the browser has validated the required photo.
     event.preventDefault();
     if (sending) return;
     setSending(true);

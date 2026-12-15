@@ -38,7 +38,7 @@ const context = z.discriminatedUnion("kind", [
 const viewSchema = z.object({
   guest: z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/),
   documentKind: z.enum(["primary", "senior"]).default("primary"),
-  side: z.enum(["front", "back"]), context,
+  side: z.literal("front"), context,
 });
 
 export async function findDocument(actor: Actor, input: z.infer<typeof viewSchema>) {
@@ -126,7 +126,7 @@ export async function viewId(request: Request) {
     const result = await markedPhoto(doc[input.side]!, actor);
     const current = await photoActor();
     const verified = current?.tokenHash === actor.tokenHash && await findDocument(current, input);
-    if (!verified || verified.front !== doc.front || verified.back !== doc.back) {
+    if (!verified || verified.front !== doc.front) {
       await log("ID_DENIED");
       return unavailable();
     }

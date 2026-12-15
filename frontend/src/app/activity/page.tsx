@@ -1,4 +1,5 @@
 import { requireStaff } from "@/lib/staff";
+import { notesPath, noteTargets, type NoteTarget } from "@/lib/note-targets";
 import { supervisors } from "@/lib/staff-roles";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
@@ -7,10 +8,12 @@ import Link from "@/components/layout/link";
 export default async function Activity({ searchParams }: { searchParams: Promise<{ view?: string; page?: string }> }) {
   await requireStaff(supervisors);
   const params = await searchParams;
-  const ids = params.view === "ids";
+  const view = params.view === "ids" || params.view === "maintenance" ? params.view : "all";
   const page = Math.max(1, Math.min(100000, Number.parseInt(params.page || "1", 10) || 1));
   const events = await prisma.staffEvent.findMany({
-    where: ids ? { action: { startsWith: "ID_" } } : {},
+    where: view === "ids" ? { action: { startsWith: "ID_" } } : view === "maintenance" ? {
+      action: { in: ["HOUSEKEEPING_REPORT", "HOUSEKEEPING_BLOCK", "HOUSEKEEPING_RESOLVE"] },
+    } : {},
     orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 51, skip: 50 * (page - 1),
     include: { actor: { select: { firstName: true, lastName: true } } },
   });
@@ -21,24 +24,28 @@ export default async function Activity({ searchParams }: { searchParams: Promise
     prisma.user.findMany({ where: { id: { in: targets("STAFF_") } }, select }),
   ]);
   const date = new Intl.DateTimeFormat("en-PH", { dateStyle: "medium", timeStyle: "medium", timeZone: "Asia/Manila" });
-  const href = "/activity?view=" + (ids ? "ids" : "all") + "&page=";
+  const href = "/activity?view=" + view + "&page=";
   return <PageContainer>
     <h1 className="text-3xl font-semibold">Activity log</h1>
-    <div className="my-5 flex gap-4 text-sm">
-      <Link href="/activity" className={!ids ? "text-primary underline" : ""}>All activity</Link>
-      <Link href="/activity?view=ids" className={ids ? "text-primary underline" : ""}>ID access</Link>
+    <div className="my-5 flex flex-wrap gap-4 text-sm">
+      <Link href="/activity" className={view === "all" ? "text-primary underline" : ""}>All activity</Link>
+      <Link href="/activity?view=ids" className={view === "ids" ? "text-primary underline" : ""}>ID access</Link>
+      <Link href="/activity?view=maintenance" className={view === "maintenance" ? "text-primary underline" : ""}>Maintenance</Link>
     </div>
     <div className="overflow-x-auto rounded-xl border bg-card">
       <table className="w-full text-left text-sm [&_th]:p-4 [&_td]:p-4">
         <thead className="bg-muted"><tr><th>Cebu time</th><th>Employee</th><th>Action</th><th>Record</th><th>Reason</th></tr></thead>
         <tbody>{events.slice(0, 50).map(e => {
           const person = (e.action.startsWith("STAFF_") ? employees : guests).find(p => p.id === e.target);
+          const noteTarget = (Object.keys(noteTargets) as NoteTarget[]).find(kind => noteTargets[kind].event === e.action);
+          const noteLink = noteTarget && e.target ? notesPath(noteTarget, e.target) + "#staff-notes" : null;
           return <tr key={e.id} className="border-t">
             <td>{date.format(e.createdAt)}</td>
-            <td>{e.actor ? e.actor.firstName + " " + e.actor.lastName : "Unauthenticated"}</td>
+            <td>{e.actor ? e.actor.firstName + " " + e.actor.lastName : e.action === "ID_PHOTO_CLEANUP" ? "System" : "Unauthenticated"}</td>
             <td>{e.action.replaceAll("_", " ")}</td>
-            <td>{person ? person.firstName + " " + person.lastName : e.target || "—"}</td>
-            <td>{e.reason || "—"}</td>
+            <td>{noteLink ? <Link href={noteLink} className="text-primary hover:underline">View notes</Link> :
+              person ? person.firstName + " " + person.lastName : e.target || "—"}</td>
+            <td className="whitespace-pre-wrap break-words">{e.reason || "—"}</td>
           </tr>;
         })}</tbody>
       </table>
