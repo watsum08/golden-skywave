@@ -1,5 +1,4 @@
 import type { Prisma } from "@prisma/client";
-import { HeadObjectCommand } from "@aws-sdk/client-s3";
 import { BookingError, iso, today } from "./reservations/calendar";
 import { masked } from "./guests";
 
@@ -68,13 +67,10 @@ export function matchesStayDocument(
 }
 
 async function photoExists(front: string) {
-  const { r2, R2_BUCKET_NAME } = await import("./r2");
+  const { idPhotoSize } = await import("./id-photo-storage");
   try {
-    const photo = await r2.send(new HeadObjectCommand({ Bucket: R2_BUCKET_NAME, Key: front }));
-    return (photo.ContentLength ?? 0) > 0;
-  } catch (error) {
-    if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404)
-      return false;
+    return (await idPhotoSize(front)) > 0;
+  } catch {
     throw new BookingError("Could not verify ID storage. Retry before taking new photos.");
   }
 }

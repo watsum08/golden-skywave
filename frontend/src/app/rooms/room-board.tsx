@@ -121,7 +121,7 @@ export function RoomBoard({ rooms }: { rooms: RoomTile[] }) {
               <span className="text-sm text-muted-foreground">{group.length} {group.length === 1 ? "room" : "rooms"}</span>
               <span className="flex-1 border-t" />
             </div>
-            <div className="grid items-start gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+            <div className="grid auto-rows-[21rem] gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
               {group.map(room => <div key={room.id} className="min-w-0">{room.card}</div>)}
             </div>
           </section>

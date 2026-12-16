@@ -9,7 +9,20 @@ import { bookingActor } from "@/lib/reservations/access";
 import { BookingError } from "@/lib/reservations/calendar";
 import { inventoryTransaction } from "@/lib/reservations/inventory";
 import { type NoteTarget, notesPath, noteTargets } from "@/lib/note-targets";
-import { logEvent } from "@/lib/staff";
+import { logEvent, staffSession } from "@/lib/staff";
+import { supervisors } from "@/lib/staff-roles";
+
+const removalEventId = (id: string) => "note-removal:" + id.toLowerCase();
+const cebuTime = new Intl.DateTimeFormat("en-PH", {
+  timeZone: "Asia/Manila", dateStyle: "medium", timeStyle: "medium",
+});
+
+function revalidateNoteViews(kind: NoteTarget, targetId: string) {
+  revalidatePath(notesPath(kind, targetId));
+  if (kind === "room") revalidatePath("/rooms");
+  if (kind === "guest") revalidatePath("/check-ins/[checkInId]", "page");
+  revalidatePath("/activity");
+}
 
 export async function addStaffNote(kind: NoteTarget, targetId: string, state: NoteFormState,
   form: FormData): Promise<NoteFormState> {
@@ -32,6 +45,11 @@ export async function addStaffNote(kind: NoteTarget, targetId: string, state: No
         return;
       }
 
+      const removed = await tx.staffEvent.findUnique({
+        where: { id: removalEventId(request.data) }, select: { id: true },
+      });
+      if (removed) throw new BookingError("This note was removed. Reload to add another note.");
+
       await tx.staffNote.create({
         data: { id: request.data, body: text.data, authorId, [target.field]: targetId },
       });
@@ -43,7 +61,40 @@ export async function addStaffNote(kind: NoteTarget, targetId: string, state: No
       return retry("This note record was not found.");
     return retry("Could not save the note. Try again from this form.");
   }
-  revalidatePath(notesPath(kind, targetId));
-  revalidatePath("/activity");
+  revalidateNoteViews(kind, targetId);
   return { requestId: randomUUID(), saved: true };
+}
+
+export async function removeStaffNote(kind: NoteTarget, targetId: string, _state: string, form: FormData): Promise<string> {
+  const noteId = z.uuid().safeParse(form.get("noteId"));
+  if ((kind !== "guest" && kind !== "room") || typeof targetId !== "string" || !/^[\w-]{1,100}$/.test(targetId) ||
+      !noteId.success) return "This note record was not found.";
+
+  const target = noteTargets[kind];
+  try {
+    await inventoryTransaction(async tx => {
+      const actor = await staffSession(tx);
+      if (!actor || actor.mustChangePassword || !supervisors.includes(actor.level))
+        throw new BookingError("Only managers and admins can remove notes.");
+
+      const note = await tx.staffNote.delete({
+        where: { id: noteId.data, [target.field]: targetId },
+        select: { body: true, createdAt: true, author: { select: { firstName: true, lastName: true } } },
+      });
+      await tx.staffEvent.create({
+        data: {
+          id: removalEventId(noteId.data), actorId: actor.id, action: target.removalEvent, target: targetId,
+          reason: `Original note by ${note.author.firstName} ${note.author.lastName} · ${cebuTime.format(note.createdAt)} Cebu\n\n${note.body}`,
+        },
+      });
+    });
+  } catch (error) {
+    if (error instanceof BookingError) return error.message;
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2025")
+      return "This note is already gone or belongs to another record.";
+    return "Could not remove the note. Refresh and try again.";
+  }
+
+  revalidateNoteViews(kind, targetId);
+  return "";
 }

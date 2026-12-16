@@ -6,6 +6,7 @@ import { logEvent } from "@/lib/staff";
 import { prisma } from "@/lib/prisma";
 import { encodeTextReceipt, encodeThermalReceipt } from "@/lib/thermal-receipt";
 import { sendThermalReceipt, thermalPrinter, useThermalTextMode } from "@/lib/thermal-printer";
+import { depositReference } from "@/lib/deposit-acknowledgment";
 
 type PrintState = { message: string; sent: boolean };
 
@@ -17,12 +18,16 @@ export async function printThermalReceipt(
 
   let actorId: string;
   let receipt: NonNullable<Awaited<ReturnType<typeof loadReceipt>>>;
+  let jobReference: string;
   try {
     actorId = await bookingActor();
     const record = await loadReceipt(checkInId, paymentId);
     if (!record) return { message: "Receipt not found.", sent: false };
     receipt = record;
-    await logEvent(prisma, actorId, "THERMAL_PRINT_REQUESTED", paymentId, receipt.receiptNumber);
+    jobReference = record.depositAmount
+      ? record.receiptNumber + " · " + depositReference(record.receiptNumber)
+      : record.receiptNumber;
+    await logEvent(prisma, actorId, "THERMAL_PRINT_REQUESTED", paymentId, jobReference);
   } catch {
     return { message: "Could not prepare the receipt. Check your session and try again.", sent: false };
   }
@@ -37,11 +42,12 @@ export async function printThermalReceipt(
   }
   try {
     await logEvent(prisma, actorId, sent ? "THERMAL_PRINT_SENT" : "THERMAL_PRINT_UNCONFIRMED",
-      paymentId, receipt.receiptNumber);
+      paymentId, jobReference);
   } catch {
     console.error("Could not record the thermal print result.");
   }
   return sent
-    ? { message: "Sent to the thermal printer. Check the printer for the receipt.", sent }
+    ? { message: receipt.depositAmount ? "Both slips sent. Check the printer for the payment receipt and deposit acknowledgment."
+      : "Sent to the thermal printer. Check the printer for the receipt.", sent }
     : { message: "Could not confirm delivery. Check the printer or emulator before trying again.", sent };
 }

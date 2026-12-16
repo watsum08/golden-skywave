@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { CheckCircle2, Search } from "lucide-react";
 import { pesos } from "@/lib/reservations/calendar";
+import type { CheckInRoomStatus } from "@/lib/check-in-rooms";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -14,15 +15,43 @@ type PickerRoom = {
   remainingCapacity: number;
   baseRatePerNight: string;
   subtotal?: string;
+  status?: CheckInRoomStatus;
+};
+
+const readyTone = "bg-teal-400/10 text-teal-300";
+const holdTone = "bg-primary/10 text-primary";
+const blockedTone = "bg-rose-400/10 text-rose-300";
+const neutralTone = "bg-muted text-muted-foreground";
+const statuses: Record<CheckInRoomStatus, { label: string; tone: string }> = {
+  AVAILABLE: { label: "Available", tone: readyTone },
+  RESERVED: { label: "Reserved today", tone: holdTone },
+  OCCUPIED: { label: "Occupied", tone: "bg-sky-400/10 text-sky-300" },
+  FULL: { label: "Full", tone: "bg-sky-400/10 text-sky-300" },
+  CLEANING: { label: "Cleaning", tone: holdTone },
+  MAINTENANCE: { label: "Maintenance", tone: blockedTone },
+  OUT_OF_ORDER: { label: "Out of order", tone: blockedTone },
+  STORAGE: { label: "Storage", tone: neutralTone },
+  CONFIRM_BEDS: { label: "Confirm bed assignments", tone: holdTone },
+  PARTY_TOO_LARGE: { label: "Too small for this party", tone: neutralTone },
+  UNAVAILABLE_FOR_DATES: { label: "Unavailable for these dates", tone: holdTone },
+  CHECKING: { label: "Checking dates", tone: neutralTone },
+  UNVERIFIED: { label: "Dates unverified", tone: neutralTone },
 };
 
 const floor = (room: PickerRoom) => room.roomNumber.trim()[0];
 const category = (room: PickerRoom) => room.name || room.type;
+const canSelect = (room: PickerRoom) => !room.status || room.status === "AVAILABLE";
 
 function RoomDetails({ room, showStayPrice = false }: { room: PickerRoom; showStayPrice?: boolean }) {
   const dorm = room.type === "DORM";
   const capacity = room.remainingCapacity;
   const stayPrice = showStayPrice && room.subtotal;
+  const status = room.status ? statuses[room.status] : undefined;
+  const badge = status && <span className={"inline-block rounded-md px-2 py-0.5 text-xs font-medium " + status.tone}>{status.label}</span>;
+  if (!canSelect(room)) return <>
+    <span className="min-w-0 font-semibold">Room {room.roomNumber} · {category(room)}</span>
+    <span className="max-w-36 text-right">{badge}</span>
+  </>;
   return <>
     <span className="min-w-0">
       <span className="block font-semibold">Room {room.roomNumber} · {category(room)}</span>
@@ -30,6 +59,7 @@ function RoomDetails({ room, showStayPrice = false }: { room: PickerRoom; showSt
         {capacity} {dorm ? (capacity === 1 ? "bed free" : "beds free") : (capacity === 1 ? "guest max" : "guests max")}
         {stayPrice && <> · <span className="inline-block">{pesos(room.baseRatePerNight)} {dorm ? "per bed / night" : "per night"}</span></>}
       </span>
+      {badge && <span className="mt-1 block">{badge}</span>}
     </span>
     <span className="shrink-0 text-right">
       <span className="block font-medium">{pesos(stayPrice || room.baseRatePerNight)}</span>
@@ -61,6 +91,7 @@ export function RoomPicker({ rooms, selected, locked, onSelect }: {
     setQuery("");
   }
   function choose(room: PickerRoom) {
+    if (!canSelect(room)) return;
     onSelect(room);
     reset();
     setEditing(false);
@@ -106,9 +137,9 @@ export function RoomPicker({ rooms, selected, locked, onSelect }: {
       <div key={JSON.stringify([level, type, query])} className="max-h-72 space-y-1.5 overflow-y-auto overscroll-contain pr-1">
         {matches.length === 0 && <p className="py-2 text-muted-foreground">No rooms match these filters.</p>}
         {matches.map(room => (
-          <button key={room.id} type="button" aria-pressed={room.id === selected?.id}
+          <button key={room.id} type="button" aria-pressed={room.id === selected?.id} disabled={!canSelect(room)}
             onClick={() => choose(room)}
-            className="flex w-full items-center justify-between gap-2 rounded-lg border p-3 text-left hover:border-primary/70 hover:bg-muted focus-visible:-outline-offset-2 aria-pressed:border-primary aria-pressed:bg-accent">
+            className="flex w-full items-center justify-between gap-2 rounded-lg border p-3 text-left enabled:hover:border-primary/70 enabled:hover:bg-muted focus-visible:-outline-offset-2 disabled:cursor-not-allowed disabled:bg-background/50 aria-pressed:border-primary aria-pressed:bg-accent">
             <RoomDetails room={room} showStayPrice />
           </button>
         ))}

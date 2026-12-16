@@ -19,6 +19,7 @@ export const sampleThermalReceipt: ThermalReceipt = {
   },
   correction: null,
   receiptEmailedAt: null,
+  depositAmount: null,
   cash: { tendered: "1200.00", change: "80.00" },
   amount: amount("1120.00"),
   folioLines: [{
@@ -44,5 +45,19 @@ export const sampleThermalReceipt: ThermalReceipt = {
     vat: amount("120.00"),
     exempt: zero,
     amount: amount("1120.00"),
+  }],
+};
+
+export const sampleReceiptWithDeposit: ThermalReceipt = {
+  ...sampleThermalReceipt,
+  amount: amount("1350.00"),
+  depositAmount: amount("1000.00"),
+  cash: { tendered: "1500.00", change: "150.00" },
+  folioLines: [{
+    ...sampleThermalReceipt.folioLines[0],
+    unitPrice: amount("1350.00"),
+    gross: amount("1350.00"),
+    vat: amount("144.64"),
+    amount: amount("1350.00"),
   }],
 };

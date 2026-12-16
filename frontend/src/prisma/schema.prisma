@@ -53,6 +53,7 @@ enum PaymentMethod {
   GCASH
   BOOKING_COM_PREPAID
   AGODA_PREPAID
+  KEYCARD_DEPOSIT
 }
 
 enum PaymentStatus {
@@ -78,6 +79,8 @@ model User {
   sessions StaffSession[]
   activity StaffEvent[]
   uploads IdUploadSession[]
+  gcashProofUploads GcashPaymentProof[]
+  signedCheckInForms SignedCheckInForm[]
   cleaningAssignments CleaningTask[]
   maintenanceReports MaintenanceReport[]
 
@@ -92,6 +95,8 @@ model User {
   authoredNotes StaffNote[]
   depositsTaken LockerDeposit[] @relation("DepositTaken")
   depositsClosed LockerDeposit[] @relation("DepositClosed")
+  keycardDepositsTaken KeycardDeposit[] @relation("KeycardDepositTaken")
+  keycardDepositsReturned KeycardDeposit[] @relation("KeycardDepositReturned")
   folioLines FolioLine[]
 
   createdAt DateTime @default(now())
@@ -255,7 +260,10 @@ model CheckIn {
 
   guests   CheckInGuest[]
   payments Payment[]
+  gcashProofUploads GcashPaymentProof[]
+  signedForms SignedCheckInForm[]
   deposits LockerDeposit[]
+  keycardDeposits KeycardDeposit[]
   folioLines FolioLine[]
 
   createdById String
@@ -298,6 +306,7 @@ model CheckInGuest {
   pwdExpiresOn                DateTime? @db.Date
   discountedExtras            FolioLine[]
   deposits                    LockerDeposit[]
+  keycardDeposit              KeycardDeposit?
   seniorCitizenIdNumber       String?
   seniorCitizenIdFrontFileKey String?
   seniorCitizenIdBackFileKey  String?
@@ -378,6 +387,9 @@ model Payment {
 
   referenceNumber String?
   receiptNumber   String  @unique
+  receiptRoomNumber String?
+  receiptRoomName   String?
+  receiptRoomType   RoomType?
 
   receivedById String
   receivedBy   User   @relation("PaymentReceivedBy", fields: [receivedById], references: [id])
@@ -386,11 +398,44 @@ model Payment {
   receiptEmailedAt DateTime?
   folioLines FolioLine[]
   correction PaymentCorrection?
+  gcashProof GcashPaymentProof?
+  keycardDepositId String?
+  keycardDeposit KeycardDeposit? @relation(fields: [keycardDepositId], references: [id], onDelete: Restrict)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([checkInId, paidAt])
+  @@index([keycardDepositId])
+}
+
+model GcashPaymentProof {
+  id String @id @default(uuid()) @db.Uuid
+  checkInId String
+  checkIn CheckIn @relation(fields: [checkInId], references: [id], onDelete: Restrict)
+  createdById String
+  createdBy User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  paymentId String? @unique
+  payment Payment? @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  image Bytes?
+  uploadedAt DateTime?
+  expiresAt DateTime
+
+  @@index([expiresAt])
+}
+
+model SignedCheckInForm {
+  id String @id @default(uuid()) @db.Uuid
+  checkInId String
+  checkIn CheckIn @relation(fields: [checkInId], references: [id], onDelete: Restrict)
+  createdById String
+  createdBy User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  image Bytes?
+  uploadedAt DateTime?
+  expiresAt DateTime
+
+  @@index([checkInId, uploadedAt])
+  @@index([expiresAt])
 }
 
 enum CashierMovementKind {
@@ -479,6 +524,25 @@ model LockerDeposit {
   reason String?
 
   @@index([checkInId, status])
+}
+
+model KeycardDeposit {
+  id String @id @default(cuid())
+  checkInId String
+  checkIn CheckIn @relation(fields: [checkInId], references: [id], onDelete: Restrict)
+  guestEntryId String? @unique
+  guestEntry CheckInGuest? @relation(fields: [guestEntryId], references: [id], onDelete: Restrict)
+  amount Decimal @db.Decimal(10, 2)
+  takenById String
+  takenBy User @relation("KeycardDepositTaken", fields: [takenById], references: [id], onDelete: Restrict)
+  takenAt DateTime @default(now())
+  returnedById String?
+  returnedBy User? @relation("KeycardDepositReturned", fields: [returnedById], references: [id], onDelete: Restrict)
+  returnedAt DateTime?
+  returnedAmount Decimal? @db.Decimal(10, 2)
+  payments Payment[]
+
+  @@index([checkInId])
 }
 
 model FolioLine {

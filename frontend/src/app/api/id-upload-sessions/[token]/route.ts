@@ -2,6 +2,7 @@ import { photoActor, unavailable } from "@/lib/id-view";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { uploadIdFront } from "@/lib/id-photo-pair";
+import { idUploadPage } from "@/lib/id-upload-page";
 
 const headers = { "Cache-Control": "private, no-store" };
 
@@ -12,12 +13,17 @@ export async function POST(request: Request, { params }: { params: Promise<{ tok
 }
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ token: string }> },
 ) {
+  const url = new URL(request.url);
+  const { token } = await params;
+  // Next can pass the original public URL or the rewritten URL to this handler.
+  if (url.pathname.startsWith("/id-upload/") || url.searchParams.get("view") === "upload")
+    return idUploadPage(token, url.searchParams);
+
   const actor = await photoActor();
   if (!actor) return unavailable();
-  const { token } = await params;
 
   const session = await prisma.idUploadSession.findUnique({
     where: { token, ownerId: actor.id },

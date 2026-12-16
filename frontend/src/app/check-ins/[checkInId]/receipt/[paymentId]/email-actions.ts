@@ -6,7 +6,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { bookingActor } from "@/lib/reservations/access";
 import { loadReceipt } from "@/lib/receipts";
-import { receiptEmailConfig, deliverReceiptEmail } from "@/lib/receipt-email-delivery";
+import { receiptEmailConfig, deliverHotelEmail } from "@/lib/receipt-email-delivery";
 import { buildReceiptEmail } from "@/lib/receipt-email";
 import { receiptRows, renderReceiptImage } from "@/lib/thermal-receipt";
 import { logEvent } from "@/lib/staff";
@@ -50,7 +50,7 @@ export async function sendReceiptEmail(checkInId: string, paymentId: string, las
       if (await tx.staffEvent.findUnique({ where: { id }, select: { id: true } })) return "accepted";
       if ((payment.receiptEmailedAt?.toISOString() ?? "") !== lastSent) return "stale";
 
-      const result = await deliverReceiptEmail(config, recipient.data, id, message);
+      const result = await deliverHotelEmail(config, recipient.data, id, message);
       if (result !== "accepted") {
         await logEvent(tx, actorId, result === "unknown" ? "RECEIPT_EMAIL_UNCONFIRMED" : "RECEIPT_EMAIL_FAILED",
           paymentId, receipt.receiptNumber);

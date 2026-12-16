@@ -2,6 +2,10 @@ export class BookingError extends Error {}
 
 export const iso = (day: Date) => day.toISOString().slice(0, 10);
 
+export const dayLabel = new Intl.DateTimeFormat("en-US", {
+  timeZone: "UTC", weekday: "short", month: "short", day: "numeric", year: "numeric",
+});
+
 export function dateOnly(value: string) {
   const day = new Date(value + "T00:00:00Z");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(+day) || iso(day) !== value)

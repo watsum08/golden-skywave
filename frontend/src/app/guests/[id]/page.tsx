@@ -1,5 +1,7 @@
 import { paymentLabels } from "@/lib/payment-methods";
 import Link from "@/components/layout/link";
+import { BackLink } from "@/components/layout/back-link";
+import { Eye } from "lucide-react";
 import { notFound } from "next/navigation";
 import { Prisma } from "@prisma/client";
 import { PageContainer } from "@/components/layout/PageContainer";
@@ -54,7 +56,7 @@ export default async function GuestProfile({ params, searchParams }: {
     },
   });
   if (!guest) notFound();
-  const staffNotes = await loadStaffNotes({ kind: "guest", id, page: notesPage });
+  const staffNotes = await loadStaffNotes({ kind: "guest", id, page: notesPage, level: actor.level });
   const visits = guest.checkInGuests.filter(({ checkIn }) =>
     checkIn.status === "CHECKED_IN" || checkIn.status === "CHECKED_OUT");
   const current = visits.filter(({ checkIn }) => checkIn.status === "CHECKED_IN");
@@ -69,10 +71,10 @@ export default async function GuestProfile({ params, searchParams }: {
   return (
     <PageContainer>
       <div className="space-y-5">
-        <Link className="text-sm text-primary hover:underline" href="/guests">Guest directory</Link>
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
-            <h1 className="text-3xl font-bold">{displayName(guest)}</h1>
+            <BackLink href="/guests">Back to guests</BackLink>
+            <h1 className="mt-1 text-3xl font-bold">{displayName(guest)}</h1>
             <p className="text-muted-foreground">
               {<NationalityLabel value={guest.nationality} empty="Nationality not recorded" />}{guest.isSeniorCitizen && " · Senior citizen"}
               {visits.length > 1 && " · Returning guest"}
@@ -134,7 +136,7 @@ export default async function GuestProfile({ params, searchParams }: {
               </div>
               <Button asChild variant="outline" size="sm">
                 <Link href={"/check-ins/" + stay.id + (stay.status === "PENDING_PAYMENT" ? "/payment" : "")}>
-                  {stay.status === "PENDING_PAYMENT" ? "Resume payment" : "View stay"}
+                  {stay.status === "PENDING_PAYMENT" ? "Resume payment" : <><Eye aria-hidden /> View stay</>}
                 </Link>
               </Button>
             </div>

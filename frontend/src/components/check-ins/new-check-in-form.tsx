@@ -11,7 +11,10 @@ import type {
   InputHTMLAttributes,
 } from "react";
 import type { SavedId, Side } from "@/lib/id-documents";
-import { dateOnly, iso, nights, today as propertyToday } from "@/lib/reservations/calendar";
+import type { ReservationSource } from "@prisma/client";
+import { dateOnly, iso, nights, pesos, today as propertyToday } from "@/lib/reservations/calendar";
+import { isOtaSource } from "@/lib/reservations/sources";
+import { securityDepositAmount } from "@/lib/keycard-deposit";
 import { priceCharge } from "@/lib/billing";
 import { BillBreakdown } from "./bill-breakdown";
 import { identityKey } from "@/lib/guests";
@@ -25,6 +28,7 @@ import { StayDates } from "./stay-dates";
 import { NationalityPicker } from "@/components/ui/nationality-picker";
 import { DateField } from "@/components/ui/date-field";
 import { readUploadStatus } from "@/lib/upload-status";
+import { receptionUploadOrigin } from "@/lib/reception-upload-origin";
 import { BedPicker } from "./bed-picker";
 import { GuestMatch, type GuestChoice } from "./guest-match";
 import { searchRooms } from "@/app/reservations/actions";
@@ -36,7 +40,7 @@ import {
   createCheckInAction,
   type CreateCheckInState,
 } from "@/app/check-ins/new/actions";
-import type { AvailableRoom } from "@/app/check-ins/new/page";
+import type { CheckInRoom } from "@/lib/check-in-rooms";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -48,13 +52,14 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
 type NewCheckInFormProps = {
-  availableRooms: AvailableRoom[];
+  rooms: CheckInRoom[];
   initialRoomId?: string;
   today: string;
   canMatchGuests: boolean;
   suggestedGuest?: { id: string; firstName: string; lastName: string; primaryIdType: string | null } | null;
   booking?: {
-    id: string; version: number; code: string; departure: string; guestCount: number;
+    id: string; version: number; departure: string; guestCount: number;
+    source: ReservationSource | null;
     firstName: string; lastName: string; phone: string; email: string;
     nationality: string;
   };
@@ -66,6 +71,7 @@ type IdUploadQrSectionProps = {
   now: number;
   description: string;
   upload: UploadState;
+  submitting: boolean;
   onPatch: (patch: Partial<UploadState>) => void;
 };
 
@@ -113,7 +119,7 @@ function isUploadReady(upload: UploadState, now: number) {
 }
 
 export function NewCheckInForm({
-  availableRooms,
+  rooms,
   initialRoomId,
   today,
   canMatchGuests,
@@ -122,8 +128,8 @@ export function NewCheckInForm({
 }: NewCheckInFormProps) {
   const initialSelectedRoomId =
     initialRoomId &&
-    availableRooms.some(
-      (room) => room.id === initialRoomId,
+    rooms.some(
+      (room) => room.id === initialRoomId && room.status === "AVAILABLE",
     )
       ? initialRoomId
       : "";
@@ -131,6 +137,7 @@ export function NewCheckInForm({
   const [
     actionState,
     formAction,
+    submitting,
   ] = useActionState(
     createCheckInAction,
     initialActionState,
@@ -154,10 +161,19 @@ export function NewCheckInForm({
 
   const nextGuestSequence = useRef((booking?.guestCount ?? 1) + 1);
 
-  const [departure, setDeparture] = useState(booking?.departure ?? "");
+  const [walkInDeparture, setDeparture] = useState("");
+  const [confirmedShortening, setConfirmedShortening] = useState("");
   const [walkIn, setWalkIn] = useState(false);
   const [capacity, setCapacity] = useState<{ key: string; remaining: Record<string, number>; error?: string }>();
   const count = guests.length;
+  const [now, setNow] = useState(Date.now);
+  const currentDay = iso(propertyToday(new Date(now)));
+  const earliestIdExpiry = guests.map(guest => storedId(guest, "primary", now, currentDay)?.expiresOn ??
+    guest.primaryIdExpiresOn).filter(Boolean).sort()[0];
+  const canShorten = !!booking && !!earliestIdExpiry && earliestIdExpiry > today && earliestIdExpiry < booking.departure;
+  const shorten = canShorten && confirmedShortening === earliestIdExpiry;
+  const departure = booking ? (shorten ? earliestIdExpiry : booking.departure) : walkInDeparture;
+  const idExpiresDuringStay = !!earliestIdExpiry && !!departure && departure > earliestIdExpiry;
   const searchKey = canMatchGuests && !booking && departure ? departure + "/" + count : "";
   useEffect(() => {
     if (!searchKey) return;
@@ -176,19 +192,22 @@ export function NewCheckInForm({
   }, [searchKey, departure, count, today]);
 
   const checking = !!searchKey && capacity?.key !== searchKey;
-  const options = !searchKey ? availableRooms.filter(room => room.remainingCapacity >= count) :
-    availableRooms.flatMap(room => {
-      const beds = capacity?.remaining[room.id];
-      if (checking || !beds || Math.min(room.remainingCapacity, beds) < count) return [];
-      return [{ ...room, remainingCapacity: Math.min(room.remainingCapacity, beds) }];
-    });
-  const selectedRoom = options.find(
-    (room) => room.id === selectedRoomId,
-  );
+  const availabilityError = searchKey && !checking ? capacity?.error : undefined;
+  const options: CheckInRoom[] = rooms.map(room => {
+    if (room.status !== "AVAILABLE") return room;
+    if (room.remainingCapacity < count) return { ...room, status: "PARTY_TOO_LARGE" };
+    if (!searchKey) return room;
+    if (checking) return { ...room, status: "CHECKING" };
+    if (availabilityError) return { ...room, status: "UNVERIFIED" };
+    const remainingCapacity = Math.min(room.remainingCapacity, capacity?.remaining[room.id] ?? 0);
+    return remainingCapacity < count ? { ...room, status: "UNAVAILABLE_FOR_DATES" } : { ...room, remainingCapacity };
+  });
+  const selectedOption = options.find(room => room.id === selectedRoomId);
+  const selectedRoom = selectedOption?.status === "AVAILABLE" ? selectedOption : undefined;
   const seniors = guests.filter(g => g.isSeniorCitizen).length;
   const pwd = guests.filter(g => g.pwd).length;
   const quote = useMemo(() => {
-    if (!selectedRoom || !departure) return null;
+    if (!selectedRoom || !departure || idExpiresDuringStay) return null;
     try {
       return priceCharge({
         rate: selectedRoom.baseRatePerNight, taxMode: "INCLUSIVE",
@@ -196,28 +215,26 @@ export function NewCheckInForm({
         guests: count, seniors, pwd, walkIn,
       });
     } catch { return null; }
-  }, [selectedRoom, departure, today, seniors, pwd, count, walkIn]);
+  }, [selectedRoom, departure, today, seniors, pwd, count, walkIn, idExpiresDuringStay]);
   // Preserve the chosen dorm beds through a date recheck. Submission still
   // requires an offer covering every night.
-  const bedRoom = checking ? availableRooms.find(room => room.id === selectedRoomId) : selectedRoom;
+  const bedRoom = selectedOption?.status === "CHECKING" ? selectedOption : selectedRoom;
 
   const largestAvailableCapacity =
     useMemo(() => {
       return Math.max(
         1,
-        ...availableRooms.map(
+        ...rooms.map(
           (room) => room.remainingCapacity,
         ),
       );
-    }, [availableRooms]);
+    }, [rooms]);
 
   const maximumGuestCount =
     selectedRoom?.remainingCapacity ??
     largestAvailableCapacity;
 
-  const [now, setNow] = useState(Date.now);
   const [requiredFieldError, setRequiredFieldError] = useState("");
-  const currentDay = iso(propertyToday(new Date(now)));
   const documents = requiredDocuments(guests, now, currentDay);
   const hasActiveSession = guests.some(g =>
     storedId(g, "primary", now, currentDay) || (g.isSeniorCitizen && storedId(g, "senior", now, currentDay))
@@ -226,7 +243,7 @@ export function NewCheckInForm({
   );
 
   useEffect(() => {
-    if (!hasActiveSession) return;
+    if (!hasActiveSession || submitting) return;
     const tick = () => setNow(Date.now());
     tick();
     const timer = window.setInterval(tick, 1000);
@@ -235,7 +252,7 @@ export function NewCheckInForm({
       window.clearInterval(timer);
       window.removeEventListener("focus", tick);
     };
-  }, [hasActiveSession]);
+  }, [hasActiveSession, submitting]);
 
   const documentsReady = documents.every(({ upload }) =>
     isUploadReady(upload, now),
@@ -319,6 +336,7 @@ export function NewCheckInForm({
   return (
     <form
       action={formAction}
+      aria-busy={submitting}
       onSubmit={(event) => {
         const missingNationality = event.currentTarget.querySelector<HTMLButtonElement>("[data-required-nationality-missing]");
         if (missingNationality) {
@@ -355,7 +373,7 @@ export function NewCheckInForm({
       <input
         type="hidden"
         name="roomId"
-        value={selectedRoomId}
+        value={selectedRoom?.id ?? ""}
       />
 
       <input
@@ -364,27 +382,14 @@ export function NewCheckInForm({
         value={guests.length}
       />
 
-      <div>
-        <h1 className="text-3xl font-bold">
-          {booking ? "Check in " + booking.code : "Check-in"}
-        </h1>
-
-        <p className="text-muted-foreground">
-          Register every guest, assign a room or
-          dorm beds, then continue to payment.
-        </p>
-      </div>
-
       {booking && (
-        <div className="rounded-lg border border-primary bg-accent p-3 text-sm">
+        <>
           <input type="hidden" name="reservationId" value={booking.id} />
           <input type="hidden" name="reservationVersion" value={booking.version} />
-          Using the booked rate. To change the lead guest, room, dates or party size,{" "}
-          <Link className="text-primary underline" href={"/reservations/" + booking.id}>amend the reservation</Link>.
-        </div>
+        </>
       )}
 
-      {actionState.error && (
+      {!submitting && actionState.error && (
         <div
           role="alert"
           aria-live="polite"
@@ -405,6 +410,17 @@ export function NewCheckInForm({
 
             <CardContent className="grid gap-4 md:grid-cols-2">
               <StayDates today={today} departure={departure} locked={!!booking} onChange={setDeparture} />
+              {(idExpiresDuringStay || canShorten) && <div className="space-y-2 rounded-lg border border-primary/40 bg-accent p-3 text-sm md:col-span-2">
+                <p>A guest&apos;s primary ID is valid through <strong>{earliestIdExpiry}</strong>. Check-out must be on or before that date.</p>
+                {canShorten && <label className="flex items-start gap-2">
+                  <input type="checkbox" name="shortenForIdExpiry" className="mt-1 size-4 shrink-0" checked={shorten}
+                    onChange={event => setConfirmedShortening(event.target.checked ? earliestIdExpiry : "")} />
+                  <span>Cancel the original reservation ending {booking.departure} and check in through {earliestIdExpiry}.</span>
+                </label>}
+                {canShorten && isOtaSource(booking.source) && <p>Confirm the revised dates and any prepayment in the booking platform.</p>}
+                {!booking && earliestIdExpiry > today && <Button type="button" size="sm" variant="outline"
+                  onClick={() => setDeparture(earliestIdExpiry)}>Use {earliestIdExpiry} as check-out</Button>}
+              </div>}
 
               <div className="space-y-2">
                 <Label htmlFor="guestCountDisplay">
@@ -432,6 +448,14 @@ export function NewCheckInForm({
                   {maximumGuestCount} {maximumGuestCount === 1 ? "guest" : "guests"}
                 </p>
               </div>
+              {booking && (
+                <p className="text-xs text-muted-foreground md:col-span-2">
+                  This check-in uses the booked rate. If the lead guest, room, dates, or guest count needs to change,{" "}
+                  <Link href={"/reservations/" + booking.id} className="font-medium underline underline-offset-2 hover:text-foreground">
+                    amend the reservation
+                  </Link>{" "}before continuing.
+                </p>
+              )}
             </CardContent>
           </Card>
 
@@ -542,6 +566,9 @@ export function NewCheckInForm({
 
                   <NationalityPicker name={prefix + ".nationality"} value={guest.nationality} required
                     onChange={nationality => updateGuest(guest.clientId, { nationality })} />
+                  <DateField name={prefix + ".dateOfBirth"} label="Date of birth on ID (optional)"
+                    today={currentDay} last={currentDay} value={guest.dateOfBirth} clearable
+                    onChange={dateOfBirth => updateGuest(guest.clientId, { dateOfBirth })} />
 
                   {primary ? (
                     <RetainedId side="primary" saved={primary} prefix={prefix} choice={guest.choice}
@@ -584,6 +611,7 @@ export function NewCheckInForm({
                         title={`Upload Guest ${index + 1} ID with phone`}
                         description="Upload a photo of the front of this guest's primary ID."
                         upload={guest.primaryUpload}
+                        submitting={submitting}
                         onPatch={patch => patchGuestUpload(guest.clientId, "primary", guest.primaryUpload, patch)}
                       />
                     </div>
@@ -642,6 +670,7 @@ export function NewCheckInForm({
                           index + 1
                         } Senior Citizen ID`}
                         description="Upload a photo of the front of this guest's Senior Citizen ID."
+                        submitting={submitting}
                         upload={
                           guest.seniorUpload
                         }
@@ -670,14 +699,16 @@ export function NewCheckInForm({
           </CardHeader>
 
           <CardContent className="space-y-4">
-            {checking ? <p role="status">Checking availability…</p> : options.length === 0 ? (
+            {checking && <p role="status" className="text-sm text-muted-foreground">Checking availability…</p>}
+            {availabilityError && <p role="alert" className="text-sm text-destructive">{availabilityError}</p>}
+            {!checking && !availabilityError && !options.some(room => room.status === "AVAILABLE") && (
               <p role="status" className="text-sm text-muted-foreground">
-                {(searchKey && capacity?.error) || "No rooms available for this party and stay."}
+                No rooms available for this party and stay.
               </p>
-            ) : (
-              <RoomPicker rooms={options}
-                selected={selectedRoom} locked={!!booking} onSelect={room => setSelectedRoomId(room.id)} />
             )}
+            <RoomPicker rooms={options}
+              selected={selectedRoom ?? (selectedOption?.status === "CHECKING" ? selectedOption : undefined)}
+              locked={!!booking} onSelect={room => setSelectedRoomId(room.id)} />
 
             {bedRoom?.type === "DORM" && (
               <BedPicker key={bedRoom.id + "-" + guests.length + "-" + bedRoom.beds.join(",")}
@@ -707,11 +738,15 @@ export function NewCheckInForm({
               </p>}
               <BillBreakdown line={quote} />
             </div>}
+            {selectedRoom && <p className="text-sm text-muted-foreground">
+              Refundable security deposit at check-in{" "}
+              <strong className="text-foreground">{pesos(securityDepositAmount(selectedRoom.type === "DORM", count))} cash</strong>.
+            </p>}
             {!departure && <p className="text-sm text-muted-foreground">
               Choose a check-out date to verify availability for the entire stay.
             </p>}
             {requiredFieldError && <p role="alert" className="text-sm text-destructive">{requiredFieldError}</p>}
-            {invalidDocuments.length > 0 ? (
+            {!submitting && (invalidDocuments.length > 0 ? (
               <div role="alert" className="text-sm text-destructive">
                 Generate a new QR code and upload a new front photo for
                 <ul className="list-inside list-disc">
@@ -726,7 +761,7 @@ export function NewCheckInForm({
               <p className="text-sm text-muted-foreground">
                 Upload the front of each ID that has no valid photo on file.
               </p>
-            )}
+            ))}
 
             <SubmitButton
               pendingLabel="Creating check-in…"
@@ -876,31 +911,6 @@ function IdTypeField({
   );
 }
 
-function getUploadBaseUrl(): string {
-  const configuredUrl =
-    process.env.NEXT_PUBLIC_APP_URL?.trim();
-
-  if (!configuredUrl) {
-    return window.location.origin;
-  }
-
-  const withoutTrailingSlash =
-    configuredUrl.replace(/\/+$/, "");
-
-  if (
-    withoutTrailingSlash.startsWith(
-      "http://",
-    ) ||
-    withoutTrailingSlash.startsWith(
-      "https://",
-    )
-  ) {
-    return withoutTrailingSlash;
-  }
-
-  return `http://${withoutTrailingSlash}`;
-}
-
 function UploadCode({ url }: { url: string }) {
   return <>
     <div className="mx-auto w-fit max-w-full rounded-lg bg-white p-4 [&_svg]:h-auto [&_svg]:max-w-full">
@@ -916,6 +926,7 @@ function IdUploadQrSection({
   title,
   description,
   upload,
+  submitting,
   onPatch,
 }: IdUploadQrSectionProps) {
   const onPatchRef = useRef(onPatch);
@@ -929,7 +940,7 @@ function IdUploadQrSection({
   const problem = uploadProblem(upload, now);
   const seconds = Math.max(0, Math.ceil((upload.deadline - now) / 1000));
   const uploadUrl = upload.token
-    ? `${getUploadBaseUrl()}/id-upload/${encodeURIComponent(
+    ? `${receptionUploadOrigin()}/id-upload/${encodeURIComponent(
         upload.token,
       )}`
     : "";
@@ -973,7 +984,8 @@ function IdUploadQrSection({
   }
 
   useEffect(() => {
-    if (!upload.token || problem || upload.isCreating) return;
+    // Saving consumes the QR session before the payment redirect completes.
+    if (submitting || !upload.token || problem || upload.isCreating) return;
 
     const controller = new AbortController();
     const apply = onPatchRef.current;
@@ -1020,8 +1032,15 @@ function IdUploadQrSection({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [upload.token, upload.deadline, upload.isCreating, problem,
+  }, [submitting, upload.token, upload.deadline, upload.isCreating, problem,
       upload.frontVersion]);
+
+  if (submitting) return (
+    <div className="space-y-2 rounded-xl border p-4">
+      <h3 className="font-semibold">{title}</h3>
+      <p className="text-sm font-medium text-primary">Front photo received</p>
+    </div>
+  );
 
   return (
     <div className="space-y-4 rounded-xl border p-4">

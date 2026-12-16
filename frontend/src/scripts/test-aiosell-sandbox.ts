@@ -29,6 +29,11 @@ try {
     process.exitCode = 2;
   }
 } catch (error) {
-  console.error(error instanceof AiosellError ? error.message : "The sandbox test did not complete.");
+  if (error instanceof AiosellError && error.authorizationStatus !== undefined) {
+    console.error(`Aiosell rejected Basic Auth (HTTP ${error.authorizationStatus}) for sandbox-pms / sample-pms.`);
+    console.error("Run Get Property / Mapping Details in the signed-in Aiosell Sandbox. If it succeeds, check that .env.local contains the current shared sandbox API username and password.");
+  } else {
+    console.error(error instanceof AiosellError ? error.message : "The sandbox test did not complete.");
+  }
   process.exitCode = 1;
 }

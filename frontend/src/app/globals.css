@@ -91,6 +91,16 @@
   margin: 11mm;
 }
 
+@page reservation-confirmation {
+  size: A4 portrait;
+  margin: 15mm;
+}
+
+@page payment-receipt {
+  size: A4 portrait;
+  margin: 15mm;
+}
+
 @media print {
   :root {
     color-scheme: light;
@@ -144,6 +154,33 @@
     padding: 0.2rem 0.32rem;
     overflow-wrap: anywhere;
     vertical-align: top;
+  }
+
+  .reservation-confirmation-print {
+    page: reservation-confirmation;
+    color: #172331;
+    background: white;
+    font-size: 11pt;
+  }
+
+  .reservation-confirmation-print dl > div,
+  .reservation-confirmation-print header,
+  .reservation-confirmation-print footer {
+    break-inside: avoid;
+  }
+
+  .payment-receipt-print {
+    page: payment-receipt;
+    background: white;
+    color: #172331;
+    --border: #d4dfe6;
+  }
+
+  .payment-receipt-print header,
+  .payment-receipt-print footer,
+  .payment-receipt-print tr,
+  .payment-receipt-print dl > div {
+    break-inside: avoid;
   }
 }
 

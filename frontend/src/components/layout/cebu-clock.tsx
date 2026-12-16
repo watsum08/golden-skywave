@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 
 const zone = "Asia/Manila";
 const date = new Intl.DateTimeFormat("en-PH", {
-  timeZone: zone, month: "short", day: "numeric", year: "numeric",
+  timeZone: zone, weekday: "short", month: "short", day: "numeric", year: "numeric",
 });
 const time = new Intl.DateTimeFormat("en-PH", {
   timeZone: zone, hour: "numeric", minute: "2-digit", hour12: true,

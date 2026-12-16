@@ -45,6 +45,7 @@ export async function correctPayment(_state: string, form: FormData): Promise<st
         where: { id: paymentId, checkInId: id },
         select: {
           amount: true, status: true, method: true, receiptNumber: true,
+          keycardDeposit: { select: { returnedAt: true } },
           checkIn: { select: { status: true } },
           folioLines: { select: { id: true, amount: true } },
         },
@@ -53,6 +54,9 @@ export async function correctPayment(_state: string, form: FormData): Promise<st
         throw new BookingError("This payment has already been corrected or is unavailable.");
       if (payment.checkIn.status !== "CHECKED_IN")
         throw new BookingError("Only payments for an in-house stay can be corrected.");
+      if (payment.method === "KEYCARD_DEPOSIT" &&
+          (kind !== "VOIDED" || !payment.keycardDeposit || payment.keycardDeposit.returnedAt))
+        throw new BookingError("A deposit application can only be voided while the deposit is still held.");
       if (kind === "REFUNDED" && payment.method !== "CASH" && !refundReference)
         throw new BookingError("Enter the confirmed refund reference from the payment provider.");
       if (!payment.amount.gt(0) || !payment.folioLines.length ||

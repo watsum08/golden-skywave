@@ -1,8 +1,10 @@
 # Automatic ID photo cleanup
 
-The cleanup scans the private R2 prefix `guest-ids/sessions/`. It covers primary and senior ID photos, plus older PWD and back-side photos. It keeps a photo while any guest profile or stay still has a valid retention deadline for that file. A legacy record with no deadline gets up to 12 calendar months from the object’s storage date. An ID’s own expiration date controls whether staff can reuse it. The saved photo retention deadline controls storage cleanup.
+For the reception-PC deployment, schedule the job on that PC and use its configured private photo directory. See the [local reception pilot](reception-local.md) for setup and outage testing.
 
-Unattached photos and expired QR sessions are eligible after a 24-hour grace period. A photo copied from a completed session to an active guest profile or stay follows its saved photo deadline. The cleanup clears references only after R2 acknowledges deletion. It leaves failed deletions available for the next run. Room, stay, guest, document-number and billing records stay in place. **Activity → ID access** shows totals under **System** when the job does work. Those entries contain counts only.
+The cleanup scans `guest-ids/sessions/` in the configured private photo store. It covers primary and senior ID photos, plus older PWD and back-side photos. It keeps a photo while any guest profile or stay still has a valid retention deadline for that file. A legacy record with no deadline gets up to 12 calendar months from the object’s storage date. An ID’s own expiration date controls whether staff can reuse it. The saved photo retention deadline controls storage cleanup.
+
+Unattached photos and expired QR sessions are eligible after a 24-hour grace period. A photo copied from a completed session to an active guest profile or stay follows its saved photo deadline. The cleanup clears references after deletion succeeds. It leaves failed deletions available for the next run. Room, stay, guest, document-number and billing records stay in place. **Activity → ID access** shows totals under **System** when the job does work. Those entries contain counts only.
 
 ## Preview before scheduling
 
@@ -23,4 +25,4 @@ This job is designed for a cloud scheduler so reception’s internet, power and 
 3. Schedule `GET /api/jobs/id-photo-cleanup` with the same header once a day. For example, `0 19 * * *` UTC runs at 03:00 Cebu time. Use the hosting provider’s scheduler or a managed HTTP scheduler. Vercel can send this header from its Cron Jobs once a schedule is configured there. [Vercel cron authentication](https://vercel.com/docs/cron-jobs/manage-cron-jobs)
 4. Check for HTTP `200` and review the activity log. `401` means the request failed authentication. `503` means the job could not complete or some files need another attempt. Configure the scheduler to report failures and keep the next daily run enabled.
 
-Access to photos ends at their recorded deadline. Physical deletion occurs on a successful cleanup run, so scheduling delays or provider outages can delay deletion. Review R2 lifecycle and backup retention separately so those policies fit the hotel’s retention requirement. The job does not change bucket lifecycle settings.
+Access to photos ends at their recorded deadline. Physical deletion occurs on a successful cleanup run, so scheduling delays or provider outages can delay deletion. The [encrypted R2 recovery backup](reception-local.md#encrypted-id-photo-recovery) removes expired recovery copies during `yarn backup:neon`. Keep both jobs scheduled if you use photo backups.

@@ -47,7 +47,7 @@ export async function changeBooking(tx: Tx, booking: Reservation, actorId: strin
   });
 }
 
-export async function availableOffers(tx: Tx, stay: StayWindow, current?: Reservation, roomId?: string) {
+export async function availableOffers(tx: Pick<Tx, "room">, stay: StayWindow, current?: Reservation, roomId?: string) {
   const { arrival, departure, guestCount } = stay;
   const rooms = await tx.room.findMany({
     where: { id: roomId, status: { notIn: ["MAINTENANCE", "OUT_OF_ORDER"] } },

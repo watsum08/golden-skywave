@@ -20,7 +20,7 @@ export type Movement = {
 };
 
 export type Notice = {
-  kind: "checkout" | "missed" | "conflict" | "payment" | "cleaning" | "maintenance";
+  kind: "checkout" | "missed" | "conflict" | "payment" | "cleaning" | "maintenance" | "signed-form";
   room: string;
   detail: string;
   href: string;
@@ -56,6 +56,7 @@ export async function getDashboard(now = new Date()) {
           select: {
             id: true, status: true, totalGuests: true, checkInDate: true, checkOutDate: true, finalAmount: true,
             payments: { where: { status: "PAID" }, select: { amount: true } },
+            signedForms: { where: { uploadedAt: { not: null } }, select: { id: true }, take: 1 },
             deposits: { where: { status: "HELD" }, select: { id: true } },
             guests: {
               orderBy: [{ isPrimaryGuest: "desc" }, { createdAt: "asc" }],
@@ -129,6 +130,9 @@ export async function getDashboard(now = new Date()) {
           detail: name + " · " + pesos(due.toString()) });
       }
       if (stay.status === "PENDING_PAYMENT") continue;
+      if (!stay.signedForms.length) notices.push({
+        kind: "signed-form", room: number, detail: name, href: href + "#signed-check-in-form",
+      });
       if (!done) {
         inHouse += stay.totalGuests;
         hasGuests = true;
@@ -191,7 +195,7 @@ export async function getDashboard(now = new Date()) {
     });
   }
 
-  const priority = { checkout: 0, missed: 1, conflict: 2, payment: 3, maintenance: 4, cleaning: 5 };
+  const priority = { checkout: 0, missed: 1, conflict: 2, payment: 3, maintenance: 4, "signed-form": 5, cleaning: 6 };
   const unfinishedFirst = (a: Movement, b: Movement) => Number(a.done) - Number(b.done);
   const counterPayments = payments.filter(p => p.status !== "VOIDED" && !isOtaPrepayment(p.method));
   const collected = counterPayments.reduce((sum, p) => sum.plus(p.amount), new Prisma.Decimal(0));

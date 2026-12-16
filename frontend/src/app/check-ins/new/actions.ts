@@ -7,6 +7,7 @@ import {
   RoomStatus,
   RoomType,
 } from "@prisma/client";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
@@ -15,9 +16,10 @@ import {
 } from "@/lib/id-documents";
 import { resolveGuest } from "@/lib/guests";
 import { activeBeds, bedInventory, openTasks, validateBeds } from "@/lib/housekeeping";
+import { arrivalsHoldingRoom, reservedGuestCount } from "@/lib/check-in-rooms";
 import { logEvent } from "@/lib/staff";
 import { bookingActor } from "@/lib/reservations/access";
-import { BookingError, today } from "@/lib/reservations/calendar";
+import { BookingError, iso, today } from "@/lib/reservations/calendar";
 import { availableOffers, changeBooking, checkVersion, inventoryTransaction, lockBooking, lockRooms } from "@/lib/reservations/inventory";
 import { priceCharge } from "@/lib/billing";
 import { prisma } from "@/lib/prisma";
@@ -25,6 +27,24 @@ import { prisma } from "@/lib/prisma";
 export type CreateCheckInState = {
   error: string | null;
 };
+
+export async function findCheckInReservation(_state: string, formData: FormData) {
+  let reservationId: string;
+  try {
+    await bookingActor();
+    const code = getOptionalString(formData, "confirmationCode")?.toUpperCase() ?? "";
+    const suffix = /^(?:GSW-)?([0-9A-F]{10})$/.exec(code)?.[1];
+    if (!suffix) return "Enter the 10-character confirmation code, with or without GSW-.";
+    const reservation = await prisma.reservation.findUnique({
+      where: { confirmationCode: "GSW-" + suffix }, select: { id: true },
+    });
+    if (!reservation) return "No reservation matches that confirmation code.";
+    reservationId = reservation.id;
+  } catch (error) {
+    return error instanceof BookingError ? error.message : "Could not look up the reservation. Try again.";
+  }
+  redirect("/check-ins/new?reservationId=" + encodeURIComponent(reservationId));
+}
 
 type CompleteUploadSession = {
   retainUntil: Date;
@@ -37,6 +57,7 @@ type ParsedGuest = {
   phoneNumber: string | null;
   email: string | null;
   nationality: string;
+  dateOfBirth: Date | null;
   primaryIdType: IdType;
   primaryIdNumber: string;
   primaryIdExpiresOn: Date;
@@ -165,10 +186,15 @@ async function prepareSavedIds(form: FormData, count: number) {
 
 function parseGuests(formData: FormData, guestCount: number, saved: Map<number, Documents>): ParsedGuest[] {
   const guests: ParsedGuest[] = [];
+  const currentDay = today();
 
   for (let index = 0; index < guestCount; index += 1) {
     const prefix = `guests.${index}`;
     const label = index === 0 ? "Primary guest" : `Guest ${index + 1}`;
+    const birthDate = getOptionalString(formData, prefix + ".dateOfBirth");
+    const dateOfBirth = birthDate ? parseDateOnly(birthDate, label + " date of birth") : null;
+    if (dateOfBirth && (dateOfBirth > currentDay || dateOfBirth.getUTCFullYear() < 1))
+      throw new CheckInActionError(label + " date of birth must be a valid date on or before today.");
 
     const isSeniorCitizen =
       formData.get(`${prefix}.isSeniorCitizen`) === "on";
@@ -207,6 +233,7 @@ function parseGuests(formData: FormData, guestCount: number, saved: Map<number, 
         formData,
         `${prefix}.nationality`,
       ),
+      dateOfBirth,
       primaryIdType: parseIdType(
         getRequiredString(
           formData,
@@ -361,6 +388,16 @@ export async function createCheckInAction(
     const saved = await prepareSavedIds(formData, guestCount);
     const guests = parseGuests(formData, guestCount, saved);
     const reservationId = getOptionalString(formData, "reservationId");
+    const idValidThrough = guests.reduce((earliest, guest) =>
+      guest.primaryIdExpiresOn < earliest ? guest.primaryIdExpiresOn : earliest, guests[0].primaryIdExpiresOn);
+    if (checkOutDate > idValidThrough)
+      throw new CheckInActionError("Check-out must be on or before " + iso(idValidThrough) +
+        ", the earliest guest ID expiry. Shorten the stay or verify a newer ID.");
+    const shorten = formData.get("shortenForIdExpiry") === "on";
+    const reservationVersion = Number(formData.get("reservationVersion"));
+    const replacementHash = reservationId && shorten ? createHash("sha256")
+      .update(JSON.stringify(["shortened-check-in", reservationId, reservationVersion, iso(checkOutDate)]))
+      .digest("hex") : null;
 
     const totalNights = Math.ceil(
       (checkOutDate.getTime() -
@@ -376,16 +413,22 @@ export async function createCheckInAction(
         await lockRooms(transaction, [roomId]);
         const booking = reservationId ? await lockBooking(transaction, reservationId) : undefined;
         if (booking) {
-          if (booking.status === "CONVERTED") {
+          const converted = booking.status === "CANCELLED" && replacementHash
+            ? await transaction.reservation.findFirst({ where: { requestHash: replacementHash, status: "CONVERTED" }, select: { id: true } })
+            : booking.status === "CONVERTED" ? booking : null;
+          if (converted) {
             const active = await transaction.checkIn.findFirst({
-              where: { reservationId: booking.id, status: { not: "CANCELLED" } },
+              where: { reservationId: converted.id, status: { not: "CANCELLED" } },
               select: { id: true },
             });
             if (active) return active.id;
           }
-          checkVersion(booking, Number(formData.get("reservationVersion")));
+          checkVersion(booking, reservationVersion);
+          const departureMatches = shorten
+            ? booking.departure > idValidThrough && +checkOutDate === +idValidThrough
+            : +booking.departure === +checkOutDate;
           if (booking.roomId !== roomId || +booking.arrival !== +checkInDate ||
-              +booking.departure !== +checkOutDate || booking.guestCount !== guests.length ||
+              !departureMatches || booking.guestCount !== guests.length ||
               booking.leadFirstName !== guests[0].firstName || booking.leadLastName !== guests[0].lastName)
             throw new CheckInActionError("The stay must match the reservation. Reload or amend it first.");
         }
@@ -408,6 +451,7 @@ export async function createCheckInAction(
             baseRatePerNight: true,
             cleaningTasks: openTasks,
             checkIns: activeBeds,
+            reservations: arrivalsHoldingRoom(checkInDate),
             capacityAdults: true,
             capacityChildren: true,
           },
@@ -442,8 +486,11 @@ export async function createCheckInAction(
           }
 
           const ready = bedInventory(room).ready;
-          const remainingBeds = ready.length;
+          const heldBeds = booking ? 0 : reservedGuestCount(room.reservations);
+          const remainingBeds = Math.max(0, ready.length - heldBeds);
           if (guests.length > remainingBeds) {
+            if (heldBeds && guests.length <= ready.length)
+              throw new CheckInActionError("Some ready beds are held for confirmed arrivals. Choose another room or find the reservation.");
             throw new CheckInActionError(
               `This dorm has only ${remainingBeds} bed${
                 remainingBeds === 1 ? "" : "s"
@@ -527,6 +574,7 @@ export async function createCheckInAction(
             nationality: guest.nationality,
             ...(guest.phoneNumber && { phoneNumber: guest.phoneNumber }),
             ...(guest.email && { email: guest.email }),
+            ...(guest.dateOfBirth && { dateOfBirth: guest.dateOfBirth }),
             ...primaryFields,
             ...(seniorUpload && { isSeniorCitizen: true, ...seniorFields }),
           };
@@ -561,11 +609,34 @@ export async function createCheckInAction(
         if (formData.has("quotedAmount") && formData.get("quotedAmount") !== line.amount)
           throw new BookingError("The quote changed. Reload and review the current rate before continuing.");
 
+        let stayReservationId = reservationId;
+        if (booking && replacementHash) {
+          const confirmationCode = "GSW-" + randomBytes(5).toString("hex").toUpperCase();
+          const requestId = randomUUID();
+          const { source, externalReference, roomId, arrival, guestCount, leadFirstName,
+            leadLastName, leadNationality, phone, email, nightlyRate } = booking;
+          const replacement = await transaction.reservation.create({
+            data: {
+              source, externalReference, roomId, arrival, guestCount, leadFirstName, leadLastName, leadNationality,
+              phone, email, nightlyRate, departure: checkOutDate, confirmationCode, requestId,
+              requestHash: replacementHash,
+              status: "CONVERTED", createdById: actorUserId,
+              events: { create: { actorId: actorUserId, version: 1, status: "CONVERTED",
+                reason: "Shortened at check-in due to primary ID expiry. Replaces " + booking.confirmationCode } },
+            },
+          });
+          stayReservationId = replacement.id;
+          const reason = "Replaced by " + confirmationCode + " at check-in due to primary ID expiry. " +
+            "Departure changed from " + iso(booking.departure) + " to " + iso(checkOutDate) + ".";
+          await changeBooking(transaction, booking, actorUserId, "CANCELLED", reason);
+          await logEvent(transaction, actorUserId, "RESERVATION_SHORTENED_AT_CHECK_IN", booking.id, reason);
+        }
+
         const checkIn =
           await transaction.checkIn.create({
             data: {
               roomId,
-              reservationId,
+              reservationId: stayReservationId,
               status:
                 CheckInStatus.PENDING_PAYMENT,
               roomRatePerNight,
@@ -621,7 +692,7 @@ export async function createCheckInAction(
           await transaction.idUploadSession.deleteMany({ where: { token: { in: consumedTokens } } });
         }
 
-        if (booking) {
+        if (booking && !shorten) {
           await changeBooking(transaction, booking, actorUserId, "CONVERTED", "Check-in awaiting payment");
         }
         await logEvent(transaction, actorUserId, "CHECK_IN_STARTED", checkIn.id);

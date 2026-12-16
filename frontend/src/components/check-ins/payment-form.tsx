@@ -22,7 +22,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { pesos } from "@/lib/reservations/calendar";
 import { isOtaPrepayment, paymentLabels } from "@/lib/payment-methods";
-import { cashChange } from "@/lib/tender";
+import { cashChange, cashCollection, cashCollectionTotal } from "@/lib/tender";
+import { GcashProofUpload } from "./gcash-proof-upload";
 
 const initialState: PaymentActionState = {
   error: null,
@@ -30,6 +31,8 @@ const initialState: PaymentActionState = {
 
 export function PaymentForm({
   checkInId,
+  cashierId,
+  cashierName,
   totalAmount,
   primaryGuestEmail,
   reserved,
@@ -38,8 +41,11 @@ export function PaymentForm({
   correctionCount = 0,
   drawerOpen = true,
   allowPrepaid = pending && reserved,
+  depositAmount,
 }: {
   checkInId: string;
+  cashierId: string;
+  cashierName: string;
   totalAmount: string;
   primaryGuestEmail: string | null;
   reserved: boolean;
@@ -48,10 +54,12 @@ export function PaymentForm({
   correctionCount?: number;
   drawerOpen?: boolean;
   allowPrepaid?: boolean;
+  depositAmount?: string;
 }) {
   const [
     state,
     formAction,
+    submitting,
   ] = useActionState(
     recordPaymentAction,
     initialState,
@@ -64,10 +72,25 @@ export function PaymentForm({
 
   const [tendered, setTendered] = useState("");
   const [otaAmount, setOtaAmount] = useState("");
+  const [cashConfirmation, setCashConfirmation] = useState("");
+  const [proofId, setProofId] = useState("");
   const isCash = paymentMethod === "CASH";
+  const isGcash = paymentMethod === "GCASH";
   const prepaid = isOtaPrepayment(paymentMethod);
   const otaMatches = prepaid && cashChange(otaAmount.trim(), totalAmount)?.change === "0.00";
-  const cash = isCash ? cashChange(tendered.trim(), totalAmount) : null;
+  const collectionTotal = cashCollectionTotal(totalAmount, depositAmount);
+  const cash = isCash ? cashCollection(tendered.trim(), totalAmount, depositAmount) : null;
+  const confirmedAmount = isCash ? cash?.tendered : depositAmount;
+  const confirmationKey = [cashierId, paymentMethod, totalAmount, depositAmount, confirmedAmount].join("|");
+  const cashConfirmed = cashConfirmation === confirmationKey;
+  const needsCashConfirmation = isCash || !!depositAmount;
+  const heading = prepaid ? (depositAmount ? "Cash to collect at check-in" : "Balance to match") : "Amount to collect";
+  const displayAmount = prepaid ? (depositAmount ?? totalAmount) : collectionTotal;
+
+  function updateTendered(amount: string) {
+    setTendered(amount);
+    setCashConfirmation("");
+  }
 
   return (
     <Card>
@@ -94,6 +117,8 @@ export function PaymentForm({
           <input type="hidden" name="expectedBalance" value={totalAmount} />
           <input type="hidden" name="correctionCount" value={correctionCount} />
           <input type="hidden" name="expectedLines" value={expectedLines} />
+          {needsCashConfirmation && <input type="hidden" name="expectedCashierId" value={cashierId} />}
+          {depositAmount && <input type="hidden" name="securityDepositAmount" value={depositAmount} />}
           <input
             type="hidden"
             name="checkInId"
@@ -109,16 +134,35 @@ export function PaymentForm({
               id="paymentMethod"
               name="paymentMethod"
               value={paymentMethod}
-              onChange={(event) =>
-                setPaymentMethod(
-                  event.target.value,
-                )
-              }
+              disabled={submitting}
+              onChange={event => {
+                setProofId("");
+                setCashConfirmation("");
+                setPaymentMethod(event.target.value);
+              }}
               required
             >
-              {Object.entries(paymentLabels).filter(([method]) => allowPrepaid || !isOtaPrepayment(method))
+              {Object.entries(paymentLabels).filter(([method]) =>
+                method !== "KEYCARD_DEPOSIT" && (allowPrepaid || !isOtaPrepayment(method)))
                 .map(([method, label]) => <option key={method} value={method}>{label}</option>)}
             </select>
+          </div>
+
+          <div className="rounded-lg border bg-muted p-4">
+            <p className="text-sm text-muted-foreground">{heading}</p>
+            <p className="text-2xl font-bold">{pesos(displayAmount)}</p>
+            {depositAmount && (
+              <dl className="mt-3 space-y-1 border-t pt-3 text-sm">
+                <div className="flex justify-between gap-3">
+                  <dt>{prepaid ? "Prepayment to verify" : "Stay payment"} · {paymentLabels[paymentMethod as keyof typeof paymentLabels]}</dt>
+                  <dd>{pesos(totalAmount)}</dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt>Refundable deposit · Cash</dt>
+                  <dd>{pesos(depositAmount)}</dd>
+                </div>
+              </dl>
+            )}
           </div>
 
           {!isCash && (
@@ -140,36 +184,22 @@ export function PaymentForm({
             </div>
           )}
 
-          <div className="rounded-lg border bg-muted p-4">
-            <p className="text-sm text-muted-foreground">
-              {prepaid ? "Balance to match" : "Amount to collect"}
-            </p>
-
-            <p className="text-2xl font-bold">
-              ₱
-              {Number(
-                totalAmount,
-              ).toLocaleString("en-PH", {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              })}
-            </p>
-          </div>
+          {isGcash && <GcashProofUpload checkInId={checkInId} proofId={proofId} onProof={setProofId} disabled={submitting} />}
 
           {isCash && (
             <div className="space-y-2">
-              <Label htmlFor="cashTendered">Cash received (PHP)</Label>
+              <Label htmlFor="cashTendered">{depositAmount ? "Total cash received, including deposit (PHP)" : "Cash received (PHP)"}</Label>
               <div className="flex flex-wrap gap-2">
                 <Input id="cashTendered" name="cashTendered" inputMode="decimal"
-                  required maxLength={11} value={tendered} className="min-w-32 flex-1"
-                  onChange={event => setTendered(event.target.value)} aria-describedby="cash-change" />
-                <Button type="button" variant="outline" onClick={() => setTendered(totalAmount)}>
+                  required maxLength={depositAmount ? 12 : 11} value={tendered} className="min-w-32 flex-1"
+                  onChange={event => updateTendered(event.target.value)} aria-describedby="cash-change" />
+                <Button type="button" variant="outline" onClick={() => updateTendered(collectionTotal)}>
                   Exact amount
                 </Button>
               </div>
               <p id="cash-change" aria-live="polite" className="text-sm text-muted-foreground">
-                {cash ? <>Change due <strong className="text-foreground">{pesos(cash.change)}</strong></> :
-                  tendered.trim() ? "Enter an amount that covers the balance, with up to two decimal places." :
+                {cash ? <>Change due <strong className="text-foreground">{pesos(cash.payment.change)}</strong></> :
+                  tendered.trim() ? "Enter an amount that covers the total to collect, with up to two decimal places." :
                   "Enter the cash received to calculate change."}
               </p>
             </div>
@@ -187,9 +217,21 @@ export function PaymentForm({
               </p>
             </div>
           )}
+          {needsCashConfirmation && <div className="rounded-lg border p-4">
+            <label className="flex items-start gap-2 text-sm font-medium">
+              <input type="checkbox" name={isCash ? "cashReceivedConfirmed" : "securityDepositConfirmed"}
+                required disabled={isCash && !cash} className="mt-0.5 size-4 shrink-0"
+                checked={cashConfirmed} onChange={event => setCashConfirmation(event.target.checked ? confirmationKey : "")} />
+              <span>
+                I, {cashierName}, confirm I received {confirmedAmount ? pesos(confirmedAmount) : "the amount entered above"} in cash
+                {depositAmount && (isCash ? " for the stay payment and refundable security deposit" : " for the refundable security deposit")}.
+              </span>
+            </label>
+          </div>}
           <SubmitButton pendingLabel="Recording payment…" className="w-full"
-            disabled={(!prepaid && !drawerOpen) || (isCash && !cash) || (prepaid && !otaMatches)}>
-            {prepaid ? "Record prepayment" : "Complete payment"}
+            disabled={((!!depositAmount || !prepaid) && !drawerOpen) || (needsCashConfirmation && !cashConfirmed) ||
+              (isCash && !cash) || (isGcash && !proofId) || (prepaid && !otaMatches)}>
+            {pending ? "Complete check-in" : prepaid ? "Record prepayment" : "Complete payment"}
           </SubmitButton>
         </form>
 

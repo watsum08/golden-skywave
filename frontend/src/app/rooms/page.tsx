@@ -11,7 +11,7 @@ import { requireStaff } from "@/lib/staff";
 import { today, iso, pesos } from "@/lib/reservations/calendar";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
-import { ArrowRight, BedSingle, KeyRound, Users } from "lucide-react";
+import { ArrowRight, BedSingle, BrushCleaning, Eye, KeyRound, Users } from "lucide-react";
 import { RoomBoard, type RoomTile } from "./room-board";
 
 const statusStyles = {
@@ -22,6 +22,8 @@ const statusStyles = {
   MAINTENANCE: "bg-destructive/10 text-destructive",
   OUT_OF_ORDER: "bg-destructive/10 text-destructive",
 };
+
+const footerAction = "flex items-center gap-2 px-4 py-3 text-sm font-medium text-primary hover:bg-muted";
 
 const OCCUPYING_STATUSES: CheckInStatus[] = [
   CheckInStatus.PENDING_PAYMENT,
@@ -95,6 +97,7 @@ export default async function RoomsPage() {
   });
   const rooms = await prisma.room.findMany({
     include: {
+      _count: { select: { internalNotes: true } },
       cleaningTasks: openTasks,
       checkIns: {
         where: {
@@ -128,6 +131,7 @@ export default async function RoomsPage() {
   const tiles: RoomTile[] = rooms.map(room => {
     const number = room.roomNumber;
     const label = room.name || room.type;
+    const noteCount = room._count.internalNotes;
     const dorm = room.type === RoomType.DORM;
     const total = room.capacityAdults + room.capacityChildren;
     const storage = total === 0 && room.type === RoomType.OTHER;
@@ -146,14 +150,14 @@ export default async function RoomsPage() {
       : status[0] + status.slice(1).toLowerCase().replaceAll("_", " ");
 
     const otherPending = room.checkIns.slice(1).filter(s => s.status === CheckInStatus.PENDING_PAYMENT).length;
-    const stays = room.checkIns.map(stay => {
+    const stays = room.checkIns.map((stay, index) => {
       const guest = stay.guests[0]?.guest;
       const name = guest ? `${guest.firstName} ${guest.lastName}` : "Guest not linked";
       const pending = stay.status === CheckInStatus.PENDING_PAYMENT;
       const due = outstanding(stay.finalAmount, stay.payments);
       const href = "/check-ins/" + stay.id;
-      return (
-        <section key={stay.id} className="space-y-1 border-t px-4 py-3 text-sm">
+      return { name, href, summary: (
+        <section key={stay.id} className="space-y-1 border-t px-4 py-3 text-sm first:border-t-0">
           <h4 className="font-medium [overflow-wrap:anywhere]">
             {guest?.id ?
               <Link href={"/guests/" + guest.id} className="hover:text-primary hover:underline">{name}</Link> : name}
@@ -167,10 +171,10 @@ export default async function RoomsPage() {
             <span className="sr-only">Check-in </span>{iso(stay.checkInDate)} →{" "}
             <span className="sr-only">Expected checkout </span>{stay.checkOutDate ? iso(stay.checkOutDate) : "Not set"}
           </p>
-          <Link href={href} aria-label={`View stay details for ${name}, room ${number}`}
+          {index > 0 && <Link href={href} aria-label={`View stay details for ${name}, room ${number}`}
             className="inline-flex items-center gap-1 py-1 font-medium text-primary hover:underline">
-            View stay details <ArrowRight className="size-3.5" aria-hidden />
-          </Link>
+            <Eye className="size-4 shrink-0" aria-hidden /> View stay details <ArrowRight className="size-3.5" aria-hidden />
+          </Link>}
           {!pending && due.gt(0) && <Link href={href + "/payment"} className="block font-medium text-primary hover:underline">
             Settle balance · {pesos(due.toString())}
           </Link>}
@@ -180,15 +184,17 @@ export default async function RoomsPage() {
             </Link>
           )}
         </section>
-      );
+      ) };
     });
+    const [primaryStay, ...otherStays] = stays;
+    const needsHousekeeping = room.cleaningTasks.length > 0;
 
     return {
       id: room.id, number, label, dorm, available,
       card: (
         <article id={`room-${room.id}`} aria-label={`Room ${number} · ${label}`}
-          className="scroll-mt-24 rounded-xl border bg-card shadow-sm target:ring-2 target:ring-primary">
-          <div className="space-y-3 p-4">
+          className="flex h-full scroll-mt-24 flex-col rounded-xl border bg-card shadow-sm target:ring-2 target:ring-primary">
+          <div className="shrink-0 space-y-3 p-4">
             <div>
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <h3 className="text-2xl font-semibold tracking-tight"><span className="sr-only">Room </span>{number}</h3>
@@ -210,48 +216,73 @@ export default async function RoomsPage() {
             )}
           </div>
 
-          <Link href={"/rooms/" + room.id + "#staff-notes"} aria-label={"Room notes for " + number}
-            className="block border-t px-4 py-3 text-sm font-medium text-primary hover:underline">
+          <Link href={"/rooms/" + room.id + "#staff-notes"}
+            aria-label={`Room notes for ${number}, ${noteCount} ${noteCount === 1 ? "note" : "notes"}`}
+            className="flex shrink-0 items-center gap-2 border-y px-4 py-3 text-sm font-medium text-primary hover:underline">
             Room notes
+            <span aria-hidden className="rounded-full bg-muted px-2 py-0.5 text-xs tabular-nums text-muted-foreground">
+              {noteCount}
+            </span>
           </Link>
 
-          {room.cleaningTasks.length > 0 && (
-            <Link href={"/housekeeping?room=" + room.id} className="block border-t p-4 text-sm text-primary hover:underline">
-              {dorm ? "Cleaning queue · Beds " + room.cleaningTasks.map(t => t.bedNumber).join(", ") : "View housekeeping"}
-            </Link>
-          )}
-          {stays[0]}
-          {stays.length > 1 && (
-            <details className="border-t text-sm">
-              <summary className="cursor-pointer px-4 py-3 text-primary hover:underline">
-                {stays.length - 1} more {stays.length === 2 ? "stay" : "stays"}
-                {otherPending > 0 && ` · ${otherPending} pending payment`}
-              </summary>
-              {stays.slice(1)}
-            </details>
-          )}
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {dorm && needsHousekeeping && (
+              <p className="px-4 py-3 text-sm text-muted-foreground">
+                Beds in cleaning queue · {room.cleaningTasks.map(task => task.bedNumber).join(", ")}
+              </p>
+            )}
+            {primaryStay?.summary}
+            {otherStays.length > 0 && (
+              <details className="border-t text-sm first:border-t-0">
+                <summary className="cursor-pointer px-4 py-3 text-primary hover:underline">
+                  {otherStays.length} more {otherStays.length === 1 ? "stay" : "stays"}
+                  {otherPending > 0 && ` · ${otherPending} pending payment`}
+                </summary>
+                {otherStays.map(stay => stay.summary)}
+              </details>
+            )}
+            {upcoming.length > 0 && (
+              <div className="space-y-1 border-t px-4 py-3 text-sm first:border-t-0">
+                <p className="font-medium">Reserved arrivals</p>
+                {upcoming.slice(0, 3).map(a => (
+                  <Link key={a.id} className="block text-primary hover:underline" href={"/reservations/" + a.id}>
+                    {+a.arrival === +day ? "Today" : iso(a.arrival)} · {a.guestCount} {a.guestCount === 1 ? "guest" : "guests"}
+                  </Link>
+                ))}
+                {upcoming.length > 3 && <Link href={"/reservations?view=all&room=" + room.id}>See all</Link>}
+              </div>
+            )}
+          </div>
 
-
-          {upcoming.length > 0 && (
-            <div className="space-y-1 border-t px-4 py-3 text-sm">
-              <p className="font-medium">Reserved arrivals</p>
-              {upcoming.slice(0, 3).map(a => (
-                <Link key={a.id} className="block text-primary hover:underline" href={"/reservations/" + a.id}>
-                  {+a.arrival === +day ? "Today" : iso(a.arrival)} · {a.guestCount} {a.guestCount === 1 ? "guest" : "guests"}
+          {(primaryStay || needsHousekeeping || available) && (
+            <footer className="shrink-0 divide-y overflow-hidden rounded-b-xl border-t">
+              {(primaryStay || needsHousekeeping) && (
+                <div className="flex divide-x">
+                  {primaryStay && (
+                    <Link href={primaryStay.href} aria-label={`View stay details for ${primaryStay.name}, room ${number}`}
+                      className={footerAction + " flex-1"}>
+                      <Eye className="size-4 shrink-0" aria-hidden /> View stay details
+                      <ArrowRight className="ml-auto size-4 shrink-0" aria-hidden />
+                    </Link>
+                  )}
+                  {needsHousekeeping && (
+                    <Link href={"/housekeeping?room=" + room.id} aria-label={`View housekeeping for room ${number}`}
+                      title="View housekeeping" className={footerAction + (primaryStay ? " shrink-0" : " flex-1")}>
+                      <BrushCleaning className="size-4 shrink-0" aria-hidden />
+                      {!primaryStay && "View housekeeping"}
+                    </Link>
+                  )}
+                </div>
+              )}
+              {available && (
+                <Link href={`/check-ins/new?roomId=${room.id}`}
+                  aria-label={`Check in to room ${number}`} className={footerAction}>
+                  <KeyRound aria-hidden className="size-4 shrink-0" />
+                  {occupied > 0 ? "Check in more guests" : "Check in"}
+                  <ArrowRight aria-hidden className="ml-auto size-4 shrink-0" />
                 </Link>
-              ))}
-              {upcoming.length > 3 && <Link href={"/reservations?view=all&room=" + room.id}>See all</Link>}
-            </div>
-          )}
-
-          {available && (
-            <Link href={`/check-ins/new?roomId=${room.id}`}
-              aria-label={`Check in to room ${number}`}
-              className="flex items-center gap-2 rounded-b-xl border-t px-4 py-3 text-sm font-medium text-primary hover:bg-muted">
-              <KeyRound aria-hidden className="size-4" />
-              {occupied > 0 ? "Check in more guests" : "Check in"}
-              <ArrowRight aria-hidden className="ml-auto size-4" />
-            </Link>
+              )}
+            </footer>
           )}
         </article>
       ),

@@ -1,4 +1,5 @@
 import Link from "@/components/layout/link";
+import { Eye } from "lucide-react";
 import type { Prisma } from "@prisma/client";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { Button } from "@/components/ui/button";
@@ -153,9 +154,9 @@ export default async function GuestsPage({ searchParams }: {
                         {activeStays.length > 0 ? <div className="space-y-2">
                           {activeStays.map(stay => <div key={stay.id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
                             <span className="rounded-md bg-accent px-2 py-1 text-primary">In-house · Room {stay.room.roomNumber}</span>
-                            <Link href={"/check-ins/" + stay.id} className="font-medium text-primary hover:underline"
+                            <Link href={"/check-ins/" + stay.id} className="inline-flex items-center gap-1.5 font-medium text-primary hover:underline"
                               aria-label={"View stay details for " + displayName(guest) + " in room " + stay.room.roomNumber}>
-                              View stay details
+                              <Eye className="size-4 shrink-0" aria-hidden /> View stay details
                             </Link>
                           </div>)}
                         </div> : visits.length ? "Previous guest" : !pending && "No visits"}

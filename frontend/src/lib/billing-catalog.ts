@@ -6,3 +6,11 @@ export const catalog = [
   { code: "LINEN", label: "Linen change on request", rate: "150.00", unit: "change" },
   { code: "LAUNDRY", label: "Laundry", rate: "100.00", unit: "kg" },
 ] as const;
+
+export const lostKeycardFee = {
+  code: "LOST_KEYCARD",
+  label: "Lost keycard fee",
+  rate: "300.00",
+  quantity: 1,
+  taxMode: "INCLUSIVE",
+} as const;

@@ -31,3 +31,20 @@ export function NoteForm({ requestId, saveAction }: {
     {state.saved && <p role="status" className="text-sm text-muted-foreground">Note saved.</p>}
   </form>;
 }
+
+export function RemoveNoteForm({ noteId, removeAction }: {
+  noteId: string;
+  removeAction: (state: string, form: FormData) => Promise<string>;
+}) {
+  const [error, action] = useActionState(removeAction, "");
+
+  return <form action={action} onSubmit={event => {
+    if (!window.confirm("Remove this note? A copy will be kept in the Activity log.")) event.preventDefault();
+  }}>
+    <input type="hidden" name="noteId" value={noteId} />
+    <SubmitButton size="sm" variant="ghost" className="text-destructive" pendingLabel="Removing note…">
+      Remove note
+    </SubmitButton>
+    {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+  </form>;
+}

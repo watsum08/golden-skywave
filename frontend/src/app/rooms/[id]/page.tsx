@@ -10,7 +10,7 @@ export default async function RoomNotesPage({ params, searchParams }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<{ notesPage?: string }>;
 }) {
-  await requireBookingPage();
+  const actor = await requireBookingPage();
   const { id } = await params;
   const { notesPage } = await searchParams;
   const room = await prisma.room.findUnique({
@@ -18,7 +18,7 @@ export default async function RoomNotesPage({ params, searchParams }: {
   });
   if (!room) notFound();
 
-  const staffNotes = await loadStaffNotes({ kind: "room", id, page: notesPage });
+  const staffNotes = await loadStaffNotes({ kind: "room", id, page: notesPage, level: actor.level });
   return <PageContainer>
     <div className="mx-auto max-w-4xl space-y-5">
       <Link href={"/rooms#room-" + id} className="text-sm font-medium text-primary hover:underline">Back to rooms</Link>

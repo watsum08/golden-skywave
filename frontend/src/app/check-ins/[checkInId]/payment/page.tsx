@@ -12,6 +12,7 @@ import { PageContainer } from "@/components/layout/PageContainer";
 import { Folio } from "@/components/check-ins/folio";
 import { chargeIds, folioQuery, outstanding } from "@/lib/folio";
 import { PaymentForm } from "@/components/check-ins/payment-form";
+import { securityDepositAmount } from "@/lib/keycard-deposit";
 
 function formatPeso(value: string): string {
   return new Intl.NumberFormat("en-PH", {
@@ -31,7 +32,7 @@ export default async function CheckInPaymentPage({
     cancelError?: string;
   }>;
 }) {
-  await requireBookingPage();
+  const cashier = await requireBookingPage();
   const { checkInId } = await params;
   const { cancelError } = await searchParams;
 
@@ -133,7 +134,7 @@ export default async function CheckInPaymentPage({
           </h1>
 
           <p className="text-muted-foreground">
-            {pending ? "Confirm payment before completing the check-in." : "Collect the remaining balance for this stay."}
+            {pending ? "Confirm the room payment and refundable cash deposit to complete check-in." : "Collect the remaining balance for this stay."}
           </p>
         </div>
 
@@ -212,7 +213,7 @@ export default async function CheckInPaymentPage({
                 <dt>Already paid</dt><dd>{formatPeso(checkIn.finalAmount.minus(balance).toString())}</dd>
               </div>
               <div className="flex justify-between gap-4 border-t pt-3 font-semibold">
-                <dt>Balance due</dt><dd>{formatPeso(balance.toString())}</dd>
+                <dt>Stay balance due</dt><dd>{formatPeso(balance.toString())}</dd>
               </div>
             </dl>
           </div>
@@ -227,6 +228,9 @@ export default async function CheckInPaymentPage({
         {payable && (
           <PaymentForm
             pending={pending} drawerOpen={drawerOpen}
+            cashierId={cashier.id}
+            cashierName={[cashier.firstName, cashier.lastName].filter(Boolean).join(" ")}
+            depositAmount={pending ? securityDepositAmount(checkIn.room.type === "DORM", checkIn.totalGuests) : undefined}
             expectedLines={chargeIds(unpaidLines)}
             correctionCount={correctionCount}
             allowPrepaid={canRecordOtaPrepayment(checkIn.status, !!checkIn.reservationId,

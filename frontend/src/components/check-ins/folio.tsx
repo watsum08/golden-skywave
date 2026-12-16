@@ -1,6 +1,7 @@
 import type { FolioLine } from "@prisma/client";
 import { iso, pesos } from "@/lib/reservations/calendar";
 import type { TaxMode } from "@/lib/billing";
+import { lostKeycardFee } from "@/lib/billing-catalog";
 import { BillBreakdown } from "./bill-breakdown";
 
 const time = new Intl.DateTimeFormat("en-PH", {
@@ -9,12 +10,18 @@ const time = new Intl.DateTimeFormat("en-PH", {
 
 type Posted = FolioLine & { postedBy?: { firstName: string; lastName: string } };
 
-export function Folio({ lines, receipt = false }: { lines: Posted[]; receipt?: boolean }) {
+export function Folio({ lines, receipt = false, guests = [] }: {
+  lines: Posted[];
+  receipt?: boolean;
+  guests?: { id: string; name: string }[];
+}) {
   return <div className="divide-y text-sm">
     {lines.map(line => (
       <div key={line.id} className="grid gap-3 py-4 sm:grid-cols-2 sm:gap-6 print:break-inside-avoid">
         <div className="space-y-1">
           <h3 className="font-semibold">{line.description}</h3>
+          {!receipt && line.catalogCode === lostKeycardFee.code && line.beneficiaryId &&
+            <p>{guests.find(guest => guest.id === line.beneficiaryId)?.name}</p>}
           {line.startsOn && line.endsOn && <p>{iso(line.startsOn)} to {iso(line.endsOn)}</p>}
           <p>{line.quantity} × {pesos(line.unitPrice.toString())}</p>
           {!receipt && line.postedBy && <>

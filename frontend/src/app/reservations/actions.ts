@@ -10,6 +10,7 @@ import { countryForNationality } from "@/lib/nationalities";
 import { logEvent } from "@/lib/staff";
 import { isOtaSource, sourceLabel } from "@/lib/reservations/sources";
 import { bookingActor } from "@/lib/reservations/access";
+import { deliverReservationConfirmation } from "@/lib/reservations/confirmation-delivery";
 import { BookingError, stayWindow, today, type Offer } from "@/lib/reservations/calendar";
 import {
   availableOffers, changeBooking, checkVersion, inventoryTransaction, lockBooking, lockRooms,
@@ -22,7 +23,7 @@ const fields = z.object({
   leadFirstName: text, leadLastName: text,
   source: z.enum(["DIRECT", "BOOKING_COM", "AGODA", ""]).optional(),
   externalReference: z.string().trim().max(128).optional(),
-  phone: z.string().trim().max(50), email: z.string().trim().toLowerCase().pipe(z.union([z.email(), z.literal("")])),
+  phone: z.string().trim().max(50), email: z.string().trim().toLowerCase().max(254).pipe(z.union([z.email(), z.literal("")])),
   leadNationality: z.string().trim().max(100).optional(),
 });
 
@@ -50,20 +51,21 @@ export async function searchRooms(from: string, to: string, count: number, edit?
   }
 }
 
-function finish(id: string): never {
+function finish(id: string, query = ""): never {
   revalidatePath("/");
   revalidatePath("/reservations");
   revalidatePath("/reservations/" + id);
   revalidatePath("/rooms");
   revalidatePath("/housekeeping");
   revalidatePath("/check-ins/new");
-  redirect("/reservations/" + id);
+  redirect("/reservations/" + id + query);
 }
 
 export async function saveBooking(edit: Edit | undefined, _state: string, form: FormData) {
-  let id: string;
+  let saved: { id: string; emailOnCreate?: boolean };
+  let actorId: string;
   try {
-    const actorId = await bookingActor();
+    actorId = await bookingActor();
     const parsed = fields.safeParse(Object.fromEntries(form));
     if (!parsed.success) throw new BookingError("Check the guest name, email and required fields.");
     const data = parsed.data;
@@ -75,13 +77,13 @@ export async function saveBooking(edit: Edit | undefined, _state: string, form: 
     const requestHash = createHash("sha256").update(JSON.stringify({
       ...data, leadNationality: country?.name,
     })).digest("hex");
-    id = await inventoryTransaction(async tx => {
+    saved = await inventoryTransaction(async tx => {
       if (!edit) {
         const existing = await tx.reservation.findUnique({ where: { requestId } });
         if (existing) {
           if (existing.createdById !== actorId || existing.requestHash !== requestHash)
             throw new BookingError("This form has already been submitted. Open a new reservation.");
-          return existing.id;
+          return { id: existing.id };
         }
       }
       const stay = stayWindow(data.arrival, data.departure, data.guestCount);
@@ -115,7 +117,7 @@ export async function saveBooking(edit: Edit | undefined, _state: string, form: 
         ].join(" · ");
         await changeBooking(tx, current, actorId, "CONFIRMED", reason, values);
         await logEvent(tx, actorId, "RESERVATION_AMENDED", current.id, reason);
-        return current.id;
+        return { id: current.id };
       }
       const created = await tx.reservation.create({
         data: {
@@ -125,12 +127,36 @@ export async function saveBooking(edit: Edit | undefined, _state: string, form: 
         },
       });
       await logEvent(tx, actorId, "RESERVATION_CREATED", created.id, sourceLabel(source));
-      return created.id;
+      return { id: created.id, emailOnCreate: !!data.email };
     }, !edit);
   } catch (error) {
     return message(error);
   }
-  finish(id);
+  if (saved.emailOnCreate) {
+    try {
+      await deliverReservationConfirmation(saved.id, 1, actorId);
+    } catch {
+      // The confirmed booking stands if the mail attempt fails unexpectedly.
+      console.error("Reservation confirmation email result could not be recorded.");
+      finish(saved.id, "?email=unconfirmed");
+    }
+  }
+  finish(saved.id);
+}
+
+type ConfirmationEmailState = { sent: boolean; message: string };
+
+export async function sendBookingConfirmation(id: string, version: number,
+  _state: ConfirmationEmailState, _form: FormData): Promise<ConfirmationEmailState> {
+  try {
+    const actorId = await bookingActor();
+    const result = await deliverReservationConfirmation(id, version, actorId);
+    revalidatePath("/reservations/" + id);
+    return result;
+  } catch (error) {
+    return { sent: false, message: error instanceof BookingError ? error.message :
+      "Email delivery could not be confirmed. Reload the reservation or try again." };
+  }
 }
 
 export async function releaseBooking(edit: Edit, _state: string, form: FormData) {

@@ -1,6 +1,6 @@
 import type { CheckInStatus, Reservation, Room } from "@prisma/client";
 import { activeBeds, bedInventory, openTasks } from "@/lib/housekeeping";
-import { nights } from "@/lib/reservations/calendar";
+import { reservationSubtotal } from "@/lib/reservations/confirmation";
 
 export const allocation = {
   room: {
@@ -34,8 +34,7 @@ export function summarize(b: Summary, day: Date) {
     (room.type === "DORM" ? bedInventory(room).ready.length < b.guestCount :
       room.cleaningTasks.length > 0 || present + b.guestCount > room.capacityAdults + room.capacityChildren)
   )));
-  const units = room.type === "DORM" ? b.guestCount : 1;
-  const subtotal = b.nightlyRate.mul(nights(b.arrival, b.departure)).mul(units).toFixed(2);
+  const subtotal = reservationSubtotal(b, room.type);
   const pending = attempt?.status === "PENDING_PAYMENT";
   const next = attempt
     ? { href: "/check-ins/" + attempt.id + (pending ? "/payment" : ""), label: pending ? "Resume payment" : "View stay" }

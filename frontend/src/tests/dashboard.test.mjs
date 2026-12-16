@@ -21,6 +21,7 @@ globalThis.prisma = db;
 assert.equal((await import("../lib/prisma.ts")).prisma, db);
 const { getDashboard } = await import("../app/dashboard.ts");
 const { default: Home } = await import("../app/page.tsx");
+const { CebuClock } = await import("../components/layout/cebu-clock.tsx");
 
 const day = n => new Date(+today() + n * 86400000);
 const amount = n => new Prisma.Decimal(n);
@@ -28,6 +29,7 @@ const stay = (id, status, totalGuests, due) => ({
   id, status, totalGuests, checkInDate: day(-2), checkOutDate: day(due), finalAmount: amount("3200"),
   payments: status === "PENDING_PAYMENT" ? [] : [{ amount: amount("3200") }],
   deposits: [],
+  signedForms: [{ id: "scanned" }],
   guests: [{ guest: { firstName: "June", lastName: "Rivera" } }],
 });
 const room = (number, status, checkIns = [], type = "STANDARD") => ({
@@ -62,6 +64,12 @@ test("the dashboard shows OTA prepayments separately from front desk collections
   assert.equal(dashboard.collected, pesos("200.00"));
   assert.equal(dashboard.counterPaymentCount, 1);
   assert.equal(dashboard.payments.length, 2);
+});
+
+test("the Cebu header clock shows the local weekday across midnight", () => {
+  const clockAt = date => renderToStaticMarkup(createElement(CebuClock, { initialTime: Date.parse(date) }));
+  assert.match(clockAt("2026-12-16T15:59:00Z"), /Wed, Dec 16, 2026/);
+  assert.match(clockAt("2026-12-16T16:00:00Z"), /Thu, Dec 17, 2026/);
 });
 
 function setup(rooms = [], bookings = [], payments = [], refunds = []) {
@@ -177,6 +185,23 @@ test("empty property displays clear empty states without invalid percentages", a
   for (const phrase of ["No arrivals today", "No departures today", "No payments received today", "No outstanding alerts"])
     assert.ok(html.includes(phrase));
   assert.doesNotMatch(html, /NaN|Infinity/);
+});
+
+test("the dashboard links missing signed forms to Stay Details after check-in and clears them after upload", async () => {
+  const inHouse = { ...stay("active", "CHECKED_IN", 1, 1), signedForms: [] };
+  const departed = { ...stay("departed", "CHECKED_OUT", 1, 0), signedForms: [] };
+  const pending = { ...stay("pending", "PENDING_PAYMENT", 1, 1), signedForms: [] };
+  setup([room("101", "OCCUPIED", [inHouse]), room("102", "AVAILABLE", [departed]),
+    room("103", "OCCUPIED", [pending])]);
+  const notices = async () => (await getDashboard()).notices.filter(notice => notice.kind === "signed-form");
+  assert.deepEqual((await notices()).map(n => n.href), [
+    "/check-ins/active#signed-check-in-form", "/check-ins/departed#signed-check-in-form",
+  ]);
+  const html = await render();
+  assert.match(html, /Signed check-in form missing/);
+  assert.match(html, /href="\/check-ins\/active#signed-check-in-form"/);
+  inHouse.signedForms.push({ id: "scan" });
+  assert.deepEqual((await notices()).map(n => n.room), ["102"]);
 });
 
 test("the seven-day room calendar separates private rooms and dorm beds and uses checkout-exclusive occupancy", async () => {

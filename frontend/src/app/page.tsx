@@ -1,6 +1,6 @@
 import {
   ArrowRight, BedDouble, CalendarPlus, CalendarX2, ChevronRight, CircleCheck,
-  ClockAlert, DoorClosed, HandCoins, LogIn, LogOut, Search,
+  ClockAlert, DoorClosed, Eye, FileText, HandCoins, LogIn, LogOut, Search,
   Sparkles, TriangleAlert, Users, Wallet, type LucideIcon,
 } from "lucide-react";
 import Link from "@/components/layout/link";
@@ -90,6 +90,7 @@ const issues = {
   conflict: { icon: DoorClosed, label: "Room not ready", color: "bg-orange-300/10 text-orange-300" },
   payment: { icon: HandCoins, label: "Awaiting payment", color: "bg-primary/10 text-primary" },
   maintenance: { icon: DoorClosed, label: "Maintenance", color: "bg-destructive/10 text-destructive" },
+  "signed-form": { icon: FileText, label: "Signed check-in form missing", color: "bg-primary/10 text-primary" },
   cleaning: { icon: Sparkles, label: "Housekeeping", color: "bg-sky-300/10 text-sky-300" },
 };
 
@@ -98,7 +99,7 @@ function Attention({ notices }: Pick<Dashboard, "notices">) {
     <section className={panel + " flex flex-col"}>
       <div className={heading}>
         <h2 className="flex items-center gap-2 text-lg font-semibold">
-          <TriangleAlert aria-hidden className="size-5 text-primary" />Needs attention
+          <TriangleAlert aria-hidden className="size-5 text-red-400" />Needs attention
           <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-sm text-primary">{notices.length}</span>
         </h2>
       </div>
@@ -209,8 +210,10 @@ function Movements({ arrivals, rows }: { arrivals?: boolean; rows: Movement[] })
                 <td>{row.room}</td>
                 <td className="hidden sm:table-cell">{badge}</td>
                 <td className="pr-4 text-right sm:pr-5">
-                  <Link className="inline-block py-2 font-medium text-primary hover:underline" href={row.href}
-                    aria-label={row.action + " · " + row.name + " · Room " + row.room}>{row.action}</Link>
+                  <Link className="inline-flex items-center gap-1 py-2 font-medium text-primary hover:underline" href={row.href}
+                    aria-label={row.action + " · " + row.name + " · Room " + row.room}>
+                    {row.action === "View stay" && <Eye className="size-3.5 shrink-0" aria-hidden />}{row.action}
+                  </Link>
                 </td>
               </tr>
             );

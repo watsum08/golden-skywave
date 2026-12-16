@@ -2,9 +2,42 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { cents, money, priceCharge } from "../lib/billing.ts";
 import { guestBenefit } from "../lib/folio.ts";
-import { catalog } from "../lib/billing-catalog.ts";
+import { Prisma } from "@prisma/client";
+import { catalog, lostKeycardFee } from "../lib/billing-catalog.ts";
+import { drawerTotals } from "../lib/cashier-balance.ts";
+import { canApplyKeycardDeposit, refundableKeycardDeposit } from "../lib/keycard-deposit.ts";
 
 const price = values => priceCharge({ rate: "1120.00", quantity: 1, taxMode: "INCLUSIVE", ...values });
+
+test("a lost-keycard fee only uses an eligible held deposit with enough funds", () => {
+  const decimal = value => new Prisma.Decimal(value);
+  const fee = priceCharge(lostKeycardFee);
+  assert.equal(fee.amount, "300.00");
+  assert.equal(fee.vat, "32.14");
+  const lost = { catalogCode: lostKeycardFee.code, amount: decimal(fee.amount), paymentId: null, beneficiaryId: "guest-a" };
+  const held = { guestEntryId: "guest-a", amount: decimal(500), returnedAt: null, payments: [] };
+  assert.ok(canApplyKeycardDeposit(held, lost));
+  assert.ok(canApplyKeycardDeposit({ ...held, guestEntryId: null, amount: decimal(1000) }, lost));
+  assert.equal(canApplyKeycardDeposit(held, { ...lost, beneficiaryId: "guest-b" }), false);
+  assert.equal(canApplyKeycardDeposit(held, { ...lost, paymentId: "paid" }), false);
+  assert.equal(canApplyKeycardDeposit(held, { ...lost, catalogCode: "LAUNDRY" }), false);
+  assert.equal(canApplyKeycardDeposit({ ...held, returnedAt: new Date() }, lost), false);
+  const afterFee = { ...held, payments: [{ amount: lost.amount }] };
+  assert.equal(refundableKeycardDeposit(afterFee).toFixed(2), "200.00");
+  assert.equal(canApplyKeycardDeposit(afterFee, lost), false);
+});
+
+test("deposit settlement recognizes a payment without counting the cash twice", () => {
+  const decimal = value => new Prisma.Decimal(value);
+  const totals = drawerTotals(decimal(0), [
+    { kind: "DEPOSIT_TAKEN", method: "CASH", amount: decimal(1000) },
+    { kind: "PAYMENT", method: "KEYCARD_DEPOSIT", amount: decimal(300) },
+    { kind: "DEPOSIT_RETURNED", method: "CASH", amount: decimal(700) },
+  ]);
+  assert.equal(totals.expectedCash.toFixed(2), "300.00");
+  assert.equal(totals.cash.collected.toFixed(2), "0.00");
+  assert.equal(totals.methods.get("KEYCARD_DEPOSIT").collected.toFixed(2), "300.00");
+});
 
 test("one verified guest in a double room gets 20% on half the VAT-exclusive room rate", () => {
   for (const benefit of ["seniors", "pwd"]) {

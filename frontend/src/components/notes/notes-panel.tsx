@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import Link from "@/components/layout/link";
-import { NoteForm, type NoteFormState } from "./note-form";
+import { NoteForm, RemoveNoteForm, type NoteFormState } from "./note-form";
 
 const noteTime = new Intl.DateTimeFormat("en-PH", {
   timeZone: "Asia/Manila", dateStyle: "medium", timeStyle: "short",
@@ -13,7 +13,7 @@ type Note = {
   author: { firstName: string; lastName: string };
 };
 
-export function NotesPanel({ label, notes, page, path, hasOlder, legacyNote, saveAction }: {
+export function NotesPanel({ label, notes, page, path, hasOlder, legacyNote, saveAction, removeAction }: {
   label: string;
   notes: Note[];
   page: number;
@@ -21,6 +21,7 @@ export function NotesPanel({ label, notes, page, path, hasOlder, legacyNote, sav
   hasOlder: boolean;
   legacyNote?: string | null;
   saveAction: (state: NoteFormState, form: FormData) => Promise<NoteFormState>;
+  removeAction?: (state: string, form: FormData) => Promise<string>;
 }) {
   const href = (target: number) => path + (target === 1 ? "" : "?notesPage=" + target) + "#staff-notes";
   return <section id="staff-notes" aria-labelledby="staff-notes-title"
@@ -32,10 +33,13 @@ export function NotesPanel({ label, notes, page, path, hasOlder, legacyNote, sav
       {notes.map(note => (
         <li key={note.id} className="space-y-1.5 py-3 text-sm">
           <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-            <p className="font-medium">{note.author.firstName} {note.author.lastName}</p>
-            <time dateTime={note.createdAt.toISOString()} className="text-xs text-muted-foreground">
-              {noteTime.format(note.createdAt)} Cebu
-            </time>
+            <div className="flex flex-1 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+              <p className="font-medium">{note.author.firstName} {note.author.lastName}</p>
+              <time dateTime={note.createdAt.toISOString()} className="text-xs text-muted-foreground">
+                {noteTime.format(note.createdAt)} Cebu
+              </time>
+            </div>
+            {removeAction && <RemoveNoteForm noteId={note.id} removeAction={removeAction} />}
           </div>
           <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{note.body}</p>
         </li>

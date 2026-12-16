@@ -152,6 +152,7 @@ export async function checkOutStayAction(formData: FormData): Promise<void> {
             totalGuests: true,
             finalAmount: true,
             deposits: { where: { status: "HELD" }, select: { id: true }, take: 1 },
+            keycardDeposits: { where: { returnedAt: null }, select: { id: true }, take: 1 },
             guests: { select: { bedNumber: true } },
             room: { select: { type: true, capacityAdults: true, capacityChildren: true } },
             status: true,
@@ -176,7 +177,8 @@ export async function checkOutStayAction(formData: FormData): Promise<void> {
           );
         }
 
-        if (checkIn.deposits.length) throw new StayActionError("Settle all deposits before checkout.");
+        if (checkIn.deposits.length || checkIn.keycardDeposits.length)
+          throw new StayActionError("Settle all deposits before checkout.");
         if (!checkIn.payments.length || !outstanding(checkIn.finalAmount, checkIn.payments).isZero()) {
           throw new StayActionError("Settle the folio before checkout.");
         }

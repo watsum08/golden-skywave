@@ -21,6 +21,7 @@ export type GuestFormState = {
   phone: string;
   email: string;
   nationality: string;
+  dateOfBirth: string;
   primaryIdType: string;
   primaryIdNumber: string;
   primaryIdExpiresOn: string;
@@ -59,6 +60,7 @@ export function createEmptyGuest(
     phone: "",
     email: "",
     nationality: "",
+    dateOfBirth: "",
     primaryIdType: "",
     primaryIdNumber: "",
     primaryIdExpiresOn: "",
@@ -121,6 +123,7 @@ export function updateGuestDetails(guest: GuestFormState, patch: Partial<GuestFo
   // Editing the identity re-runs guest matching. Only switching the selected
   // profile should discard the guest's document sessions and expiry dates.
   if (guest.lastProfileId && guest.lastProfileId !== next.lastProfileId) {
+    next.dateOfBirth = "";
     next.primaryUpload = createEmptyUpload();
     next.seniorUpload = createEmptyUpload();
     next.primaryIdExpiresOn = "";

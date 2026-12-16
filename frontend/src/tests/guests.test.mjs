@@ -242,8 +242,8 @@ test("in-house guest rows link to each current stay and keep the profile link", 
     },
   };
   const html = renderToStaticMarkup(await Directory({ searchParams: Promise.resolve({ status: "in-house" }) }));
-  assert.match(html, /href="\/check-ins\/CHECKED_IN"[^>]*>View stay details/);
-  assert.match(html, /href="\/check-ins\/active-dorm"[^>]*>View stay details/);
+  assert.match(html, /href="\/check-ins\/CHECKED_IN"[^>]*><svg[^>]*\blucide-eye\b[^>]*>[\s\S]*?<\/svg>\s*View stay details/);
+  assert.match(html, /href="\/check-ins\/active-dorm"[^>]*><svg[^>]*\blucide-eye\b[^>]*>[\s\S]*?<\/svg>\s*View stay details/);
   assert.match(html, /href="\/guests\/profile"[^>]*>View profile/);
   assert.doesNotMatch(html, /href="\/check-ins\/CHECKED_OUT"/);
 });
