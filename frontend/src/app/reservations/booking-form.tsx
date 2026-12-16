@@ -118,7 +118,9 @@ export function BookingForm({ initial, today, requestId }: {
               </label>
             ))}
             <NationalityPicker name="leadNationality" defaultValue={initial?.leadNationality ?? ""} />
-            <p className="text-muted-foreground sm:col-span-2">Enter a phone number or email. Collect IDs at check-in.</p>
+            <p className="text-sm text-muted-foreground sm:col-span-2">
+              Enter a phone number or email. {initial ? "Collect IDs at check-in." : "The PMS sends a confirmation to the email you enter."}
+            </p>
             <label className="grid min-w-0 gap-2 font-medium">
               Booking source
               <select name="source" required={!initial || !!initial.source} value={source}

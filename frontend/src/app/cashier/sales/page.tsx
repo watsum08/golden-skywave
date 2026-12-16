@@ -42,6 +42,7 @@ async function loadSales(day: ReturnType<typeof cebuBusinessDay>) {
       where: { OR: [{ paidAt: range }, { correction: { is: { createdAt: range } } }] },
       select: {
         id: true, checkInId: true, receiptNumber: true, amount: true, method: true, paidAt: true, status: true,
+        receiptRoomNumber: true,
         checkIn: { select: {
           room: { select: { roomNumber: true } },
           guests: {
@@ -92,7 +93,7 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
   }
   const { report, shifts, movements, payments } = await loadSales(day);
   const generatedAt = new Date();
-  const stayByPayment = new Map(payments.map(payment => [payment.id, payment.checkIn]));
+  const paymentsById = new Map(payments.map(payment => [payment.id, payment]));
   const shiftOpenedAt = new Map(shifts.map(shift => [shift.id, shiftTime.format(shift.openedAt)]));
   const dailyMovement = movements.filter(movement => movement.recordedAt >= day.start && movement.recordedAt < day.end);
   const loggedDeskNet = frontDeskNet(drawerTotals(zero, dailyMovement));
@@ -153,7 +154,7 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
     </section>
     <section data-pdf-section className={box}>
       <h2 className="text-lg font-semibold">Cashier reconciliation</h2>
-      <p className="text-sm text-muted-foreground">Cash movement covers this date, including locker deposits. Closing figures cover the whole shift.</p>
+      <p className="text-sm text-muted-foreground">Cash movement covers this date, including security and locker deposits. Closing figures cover the whole shift.</p>
       <dl className="flex flex-wrap gap-x-8 gap-y-2 text-sm">
         <div data-pdf-note><dt className="text-muted-foreground">Front-desk net in shift logs</dt><dd className="font-semibold">{php(loggedDeskNet)}</dd></div>
         <div data-pdf-note><dt className="text-muted-foreground">Receipt net less shift logs</dt><dd className="font-semibold">{php(ledgerDifference)}</dd></div>
@@ -177,14 +178,15 @@ export default async function SalesPage({ searchParams }: { searchParams: Promis
       {report.entries.length ? <div className="overflow-x-auto"><table className={table}>
         <thead className="bg-muted text-muted-foreground"><tr><th scope="col">Time</th><th scope="col">Receipt</th><th scope="col">Guest</th><th scope="col">Room</th><th scope="col">Activity</th><th scope="col">Method</th><th scope="col">Amount</th><th scope="col">Shift</th></tr></thead>
         <tbody>{report.entries.map(({ kind, time, payment, shiftId }) => {
-          const stay = stayByPayment.get(payment.id);
+          const detail = paymentsById.get(payment.id);
+          const stay = detail?.checkIn;
           const guest = stay?.guests[0]?.guest;
           return <tr key={kind + payment.id} className="border-t">
             <td className="whitespace-nowrap">{clock.format(time)}</td><td><Link className="text-primary hover:underline"
               href={`/check-ins/${payment.checkInId}/receipt/${payment.id}`}>{payment.receiptNumber}</Link></td>
             <td>{guest ? <Link className="text-primary hover:underline" href={"/guests/" + guest.id}>
               {guest.firstName} {guest.lastName}</Link> : "—"}</td>
-            <td>{stay?.room.roomNumber}</td><td>{entryLabels[kind]}</td><td>{paymentLabels[payment.method]}</td>
+            <td>{detail?.receiptRoomNumber ?? stay?.room.roomNumber}</td><td>{entryLabels[kind]}</td><td>{paymentLabels[payment.method]}</td>
             <td>{php(kind === "PAYMENT" ? payment.amount : payment.amount.negated())}</td>
             <td>{shiftId ? <>
               <Link className="text-primary hover:underline print:hidden" href={"/cashier?shift=" + shiftId}>View shift</Link>

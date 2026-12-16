@@ -17,8 +17,12 @@ export function loadReceipt(checkInId: string, paymentId: string) {
         method: true,
         referenceNumber: true,
         receiptNumber: true,
+        receiptRoomNumber: true,
+        receiptRoomName: true,
+        receiptRoomType: true,
         paidAt: true,
         receiptEmailedAt: true,
+        receivedById: true,
 
         receivedBy: {
           select: {
@@ -64,6 +68,11 @@ export function loadReceipt(checkInId: string, paymentId: string) {
         orderBy: [{ postedAt: "asc" }, { id: "asc" }],
       })
       : record.folioLines;
+    // The original stay payment and its check-in deposits share PostgreSQL's transaction timestamp.
+    const deposits = folioLines.some(line => line.kind === "ROOM") ? await tx.keycardDeposit.aggregate({
+      where: { checkInId, takenAt: record.paidAt, takenById: record.receivedById },
+      _sum: { amount: true },
+    }) : null;
     let cash = null;
     if (record.method === "CASH") {
       const amount = record.amount.toFixed(2);
@@ -76,6 +85,11 @@ export function loadReceipt(checkInId: string, paymentId: string) {
       const recorded = tendered && cashChange(tendered, amount);
       if (recorded && recorded.change === change) cash = recorded;
     }
-    return { ...record, folioLines, cash };
+    const { receiptRoomNumber, receiptRoomName, receiptRoomType, receivedById, ...payment } = record;
+    const room = receiptRoomNumber && receiptRoomType
+      ? { roomNumber: receiptRoomNumber, name: receiptRoomName, type: receiptRoomType }
+      : payment.checkIn.room;
+    return { ...payment, checkIn: { ...payment.checkIn, room }, folioLines, cash,
+      depositAmount: deposits?._sum.amount ?? null };
   }, { isolationLevel: "RepeatableRead" });
 }

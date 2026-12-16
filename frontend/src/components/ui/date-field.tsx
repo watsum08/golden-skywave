@@ -3,15 +3,13 @@
 import { useRef, useState } from "react";
 import { Popover } from "radix-ui";
 import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole } from "lucide-react";
-import { dateOnly, iso, nights } from "@/lib/reservations/calendar";
+import { dateOnly, dayLabel, iso, nights } from "@/lib/reservations/calendar";
 import { Button } from "./button";
 import { cn } from "@/lib/utils";
 import { Input } from "./input";
 import { Label } from "./label";
 
-export const dayLabel = new Intl.DateTimeFormat("en-US", {
-  timeZone: "UTC", weekday: "short", month: "short", day: "numeric", year: "numeric",
-});
+export { dayLabel };
 const monthName = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long" });
 const months = Array.from({ length: 12 }, (_, index) => monthName.format(new Date(Date.UTC(2000, index, 1))));
 const earliest = dateOnly("0001-01-01");
@@ -43,6 +41,7 @@ type Props = {
   value?: string;
   defaultValue?: string;
   first?: string;
+  last?: string;
   start?: string;
   locked?: boolean;
   required?: boolean;
@@ -53,15 +52,17 @@ type Props = {
 };
 
 export function DateField({
-  name, label, today, value, defaultValue, first, start, locked, required, compact, clearable, shortcuts, onChange,
+  name, label, today, value, defaultValue, first, last, start, locked, required, compact, clearable, shortcuts, onChange,
 }: Props) {
   const [local, setLocal] = useState(defaultValue ?? "");
   const selected = validDate(value ?? local);
   const min = validDate(first) ?? earliest;
+  const max = validDate(last) ?? latest;
   const anchor = validDate(today) ?? min;
   const from = validDate(start);
-  const invalid = !!selected && selected < min;
-  const clamp = (day: Date) => day < min ? min : day > latest ? latest : day;
+  const outsideRange = (day: Date) => day < min || day > max;
+  const invalid = !!selected && outsideRange(selected);
+  const clamp = (day: Date) => day < min ? min : day > max ? max : day;
   const [open, setOpen] = useState(false);
   const [cursor, setCursor] = useState(() => clamp(selected ?? anchor));
   const [yearText, setYearText] = useState("");
@@ -73,9 +74,10 @@ export function DateField({
   const nextMonth = firstOfMonth(year, monthIndex + 1);
   const days = addDays(nextMonth, -1).getUTCDate();
   const minMonth = firstOfMonth(min.getUTCFullYear(), min.getUTCMonth());
+  const maxMonth = firstOfMonth(max.getUTCFullYear(), max.getUTCMonth());
 
   function choose(day: Date | null) {
-    if (day && (day < min || day > latest)) return;
+    if (day && outsideRange(day)) return;
     const next = day ? iso(day) : "";
     if (value === undefined) setLocal(next);
     onChange?.(next);
@@ -90,7 +92,7 @@ export function DateField({
 
   function applyYear() {
     const target = Number(yearText);
-    if (!/^\d{1,4}$/.test(yearText) || target < min.getUTCFullYear() || target > latest.getUTCFullYear()) {
+    if (!/^\d{1,4}$/.test(yearText) || target < min.getUTCFullYear() || target > max.getUTCFullYear()) {
       setYearText(String(year));
       return;
     }
@@ -134,7 +136,7 @@ export function DateField({
               <select aria-label="Calendar month" value={monthIndex} className="min-w-0"
                 onChange={e => move(firstOfMonth(year, Number(e.target.value)))}>
                 {months.map((name, index) => <option key={name} value={index}
-                  disabled={firstOfMonth(year, index) < minMonth}>{name}</option>)}
+                  disabled={firstOfMonth(year, index) < minMonth || firstOfMonth(year, index) > maxMonth}>{name}</option>)}
               </select>
               <Input aria-label="Calendar year" inputMode="numeric" maxLength={4} value={yearText}
                 onChange={event => setYearText(event.target.value)} onBlur={applyYear}
@@ -145,7 +147,7 @@ export function DateField({
                   }
                 }} />
               <Button type="button" variant="ghost" size="icon" aria-label="Next month"
-                disabled={nextMonth > latest} onClick={() => move(nextMonth)}><ChevronRight /></Button>
+                disabled={nextMonth > max} onClick={() => move(nextMonth)}><ChevronRight /></Button>
             </div>
             <div className="grid grid-cols-7 gap-y-1 text-center">
               {["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map(day =>
@@ -153,7 +155,7 @@ export function DateField({
               {Array.from({ length: days }, (_, index) => {
                 const day = addDays(month, index);
                 const focused = +day === +cursor;
-                return <button key={iso(day)} type="button" disabled={day < min}
+                return <button key={iso(day)} type="button" disabled={outsideRange(day)}
                   ref={focused ? active : undefined} tabIndex={focused ? 0 : -1}
                   aria-label={dayLabel.format(day)} aria-pressed={selected !== null && +day === +selected}
                   style={!index ? { gridColumnStart: month.getUTCDay() + 1 } : undefined}
@@ -165,7 +167,7 @@ export function DateField({
                     if (!offset) return;
                     event.preventDefault();
                     const next = addDays(day, offset);
-                    if (next >= min && next <= latest) {
+                    if (!outsideRange(next)) {
                       move(next);
                       requestAnimationFrame(() => active.current?.focus());
                     }
@@ -174,8 +176,8 @@ export function DateField({
             </div>
             {(shortcuts || (clearable && selected)) && <div className="mt-2 flex gap-2 border-t pt-2">
               {shortcuts && <>
-                <Button variant="ghost" size="sm" type="button" disabled={anchor < min} onClick={() => choose(anchor)}>Today</Button>
-                <Button variant="ghost" size="sm" type="button" disabled={addDays(anchor, 1) < min}
+                <Button variant="ghost" size="sm" type="button" disabled={outsideRange(anchor)} onClick={() => choose(anchor)}>Today</Button>
+                <Button variant="ghost" size="sm" type="button" disabled={outsideRange(addDays(anchor, 1))}
                   onClick={() => choose(addDays(anchor, 1))}>Tomorrow</Button>
               </>}
               {clearable && selected && <Button variant="ghost" size="sm" type="button" onClick={() => choose(null)}>Clear date</Button>}

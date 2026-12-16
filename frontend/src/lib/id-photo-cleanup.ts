@@ -1,10 +1,8 @@
-import { DeleteObjectsCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { Prisma } from "@prisma/client";
 import { retentionDeadline } from "./id-documents";
 import { prisma } from "./prisma";
-import { r2, R2_BUCKET_NAME } from "./r2";
+import { deleteIdPhotos, listIdPhotos, requireIdPhotoStorage } from "./id-photo-storage";
 
-const prefix = "guest-ids/sessions/";
 const pageSize = 200;
 const graceMs = 24 * 60 * 60_000;
 const documents = [
@@ -32,7 +30,7 @@ function readKeys(row: PhotoRecord, doc: Document) {
 }
 
 export async function cleanIdPhotos({ dryRun = true, now = new Date() }: { dryRun?: boolean; now?: Date } = {}) {
-  if (!R2_BUCKET_NAME) throw new Error("ID photo storage is not configured.");
+  requireIdPhotoStorage();
   const cutoff = new Date(+now - graceMs);
   const summary = { dryRun, eligibleObjects: 0, deletedObjects: 0, failedObjects: 0, expiredSessions: 0 };
   const seen = new Set<string>();
@@ -69,9 +67,7 @@ export async function cleanIdPhotos({ dryRun = true, now = new Date() }: { dryRu
     summary.eligibleObjects += eligible.length;
     if (dryRun) return;
 
-    const result = await r2.send(new DeleteObjectsCommand({
-      Bucket: R2_BUCKET_NAME, Delete: { Objects: eligible.map(Key => ({ Key })), Quiet: false },
-    }));
+    const result = await deleteIdPhotos(eligible);
     const eligibleSet = new Set(eligible);
     const failures = new Set(result.Errors?.map(item => item.Key));
     const deleted = new Set((result.Deleted ?? []).flatMap(item =>
@@ -131,9 +127,7 @@ export async function cleanIdPhotos({ dryRun = true, now = new Date() }: { dryRu
   // Listing also catches uploads that never made it into the database, including a lost race to save a QR upload.
   let cursor: string | undefined;
   do {
-    const page = await r2.send(new ListObjectsV2Command({
-      Bucket: R2_BUCKET_NAME, Prefix: prefix, MaxKeys: pageSize, ContinuationToken: cursor,
-    }));
+    const page = await listIdPhotos(pageSize, cursor);
     const candidates = new Map<string, Date | null>();
     for (const { Key, LastModified } of page.Contents ?? []) {
       if (Key && sessionToken(Key) && LastModified && LastModified <= cutoff) candidates.set(Key, LastModified);

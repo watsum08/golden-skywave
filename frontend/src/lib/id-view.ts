@@ -1,5 +1,4 @@
 import { randomBytes } from "node:crypto";
-import { GetObjectCommand } from "@aws-sdk/client-s3";
 import sharp from "sharp";
 import { z } from "zod";
 import { prisma } from "./prisma";
@@ -86,12 +85,10 @@ export function unavailable(status = 403) {
   return new Response(null, { status, headers });
 }
 
-// Rasterize the watermark before sending bytes. Do not expose R2 URLs, original metadata or unmarked images.
+// Rasterize the watermark before sending bytes. Keep originals private.
 export async function markedPhoto(key: string, actor: Actor) {
-  const { r2, R2_BUCKET_NAME } = await import("./r2");
-  const file = await r2.send(new GetObjectCommand({ Bucket: R2_BUCKET_NAME, Key: key }));
-  if (!file.Body || (file.ContentLength ?? 0) > 20 * 1024 * 1024) throw new Error("Invalid photo");
-  const image = sharp(await file.Body.transformToByteArray(), { limitInputPixels: 48000000 });
+  const { readIdPhoto } = await import("./id-photo-storage");
+  const image = sharp(await readIdPhoto(key), { limitInputPixels: 48000000 });
   const { format } = await image.metadata();
   if (!["jpeg", "png", "webp", "heif"].includes(format ?? "")) throw new Error("Unsupported photo");
   const stamp = (actor.firstName + " " + actor.lastName).replace(/[<>&"']/g, "").slice(0, 35) +

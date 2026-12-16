@@ -19,6 +19,8 @@ From `frontend/src`, fetch the sandbox mapping first:
 yarn aiosell:sandbox mapping
 ```
 
+If the command reports an authorization error, run **Get Property / Mapping Details** in the signed-in Aiosell Sandbox with hotel `sandbox-pms` and partner `sample-pms`. If that succeeds, verify the current shared API credentials in the two variables above. The dashboard login and reservation webhook use separate credentials. If the browser sandbox also rejects the mapping request, ask Aiosell to verify access to the shared sandbox. Keep the test pending until the PMS command returns the mapping.
+
 Choose an active sandbox room, one of its rate plans, a test date and a sandbox channel mapped for both rates and inventory. The following command sends the four test updates for one date. Substitute values from the mapping if they differ, and keep the chosen inventory at or below the sandbox room count.
 
 ```powershell

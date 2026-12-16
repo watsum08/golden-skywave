@@ -1,11 +1,14 @@
 import { NotesPanel } from "@/components/notes/notes-panel";
 import { loadStaffNotes } from "@/lib/staff-notes";
+import { notesPath } from "@/lib/note-targets";
+import { ArrowRight, StickyNote } from "lucide-react";
 import { NationalityLabel } from "@/components/ui/nationality-label";
 import { StaffAccount, staffAccountSelect } from "@/components/layout/staff-account";
 import { PaymentCorrectionForm } from "@/components/check-ins/payment-correction-form";
 import { isOtaPrepayment, paymentLabels } from "@/lib/payment-methods";
 import Link from "@/components/layout/link";
-import { CheckInStatus, PaymentStatus } from "@prisma/client";
+import { BackLink } from "@/components/layout/back-link";
+import { CheckInStatus, PaymentStatus, Prisma } from "@prisma/client";
 import { notFound } from "next/navigation";
 
 import { activeBeds, bedInventory, openTasks } from "@/lib/housekeeping";
@@ -13,17 +16,22 @@ import { ConfirmBeds } from "@/components/check-ins/confirm-beds";
 import { IdViewer } from "@/components/check-ins/id-viewer";
 import { documentFields, documentFor, matchesStayDocument, stayDocumentFields } from "@/lib/id-documents";
 import { guestBenefit, outstanding, folioQuery } from "@/lib/folio";
-import { iso, today } from "@/lib/reservations/calendar";
+import { dayLabel, iso, today } from "@/lib/reservations/calendar";
 import { Folio } from "@/components/check-ins/folio";
 import { DepositForm } from "@/components/check-ins/locker-deposits";
 import { supervisors } from "@/lib/staff-roles";
 import { PostCharge } from "@/components/check-ins/post-charge";
+import { ReportLostKeycard } from "@/components/check-ins/report-lost-keycard";
+import { SecurityDeposits } from "@/components/check-ins/keycard-deposits";
+import { canApplyKeycardDeposit, refundableKeycardDeposit } from "@/lib/keycard-deposit";
 import { masked } from "@/lib/guests";
 import { requireBookingPage } from "@/lib/reservations/access";
 import { prisma } from "@/lib/prisma";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { Button } from "@/components/ui/button";
-import { StayActionForm } from "@/components/check-ins/stay-action-form";
+import { BlockedCheckoutButton, StayActionForm } from "@/components/check-ins/stay-action-form";
+import { SignedCheckInFormUpload } from "@/components/check-ins/signed-check-in-form-upload";
+import { PrintReceiptButton } from "@/components/check-ins/print-receipt-button";
 import {
   cancelPendingStayAction,
   checkOutStayAction,
@@ -47,15 +55,16 @@ function formatDateOnly(value: Date | null): string {
   }).format(value);
 }
 
-function formatDateTime(value: Date | null): string {
+function formatDateTime(value: Date | null, showWeekday = false): string {
   if (!value) {
     return "—";
   }
 
   return new Intl.DateTimeFormat("en-PH", {
-    dateStyle: "medium",
-    timeStyle: "short",
     timeZone: "Asia/Manila",
+    ...(showWeekday
+      ? { weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }
+      : { dateStyle: "medium", timeStyle: "short" }),
   }).format(value);
 }
 
@@ -115,12 +124,13 @@ export default async function CheckInDetailsPage({
   searchParams: Promise<{
     cancelError?: string;
     checkOutError?: string;
+    moved?: string;
     notesPage?: string;
   }>;
 }) {
   const actor = await requireBookingPage();
   const { checkInId } = await params;
-  const { cancelError, checkOutError, notesPage } = await searchParams;
+  const { cancelError, checkOutError, notesPage, moved } = await searchParams;
 
   const checkIn = await prisma.checkIn.findUnique({
     where: {
@@ -142,11 +152,24 @@ export default async function CheckInDetailsPage({
       seniorGuestCount: true,
 
       folioLines: folioQuery,
+      signedForms: {
+        where: { uploadedAt: { not: null } },
+        orderBy: [{ uploadedAt: "desc" }, { id: "desc" }],
+        select: { id: true, uploadedAt: true, createdBy: { select: { firstName: true, lastName: true } } },
+      },
       deposits: {
         orderBy: { takenAt: "desc" },
         include: {
           takenBy: { select: { firstName: true, lastName: true } },
           closedBy: { select: { firstName: true, lastName: true } },
+        },
+      },
+      keycardDeposits: {
+        orderBy: { takenAt: "asc" },
+        include: {
+          takenBy: { select: { firstName: true, lastName: true } },
+          returnedBy: { select: { firstName: true, lastName: true } },
+          payments: { where: { status: "PAID" }, select: { amount: true } },
         },
       },
       finalAmount: true,
@@ -189,6 +212,8 @@ export default async function CheckInDetailsPage({
               phoneNumber: true,
               email: true,
               nationality: true,
+              dateOfBirth: true,
+              _count: { select: { internalNotes: true } },
 
               ...documentFields,
               isSeniorCitizen: true,
@@ -210,6 +235,8 @@ export default async function CheckInDetailsPage({
           receiptNumber: true,
           paidAt: true,
           receiptEmailedAt: true,
+          gcashProof: { select: { id: true } },
+          keycardDeposit: { select: { returnedAt: true } },
           correction: { include: { correctedBy: { select: staffAccountSelect } } },
 
           receivedBy: {
@@ -236,24 +263,60 @@ export default async function CheckInDetailsPage({
 
   const primaryGuest = primaryGuestEntry?.guest;
   const guestName = primaryGuest ? getFullName(primaryGuest) : "Guest not linked";
+  const guestNoteCount = primaryGuest?._count.internalNotes ?? 0;
+  const day = today();
+  const birthday = primaryGuest?.dateOfBirth;
+  const hasBirthdayToday = checkIn.status === CheckInStatus.CHECKED_IN && birthday &&
+    iso(birthday).slice(5) === iso(day).slice(5);
+  const [firstCheckIn, firstReservation, staffNotes, openShift, moves] = await Promise.all([
+    primaryGuest && prisma.checkIn.findFirst({
+      where: {
+        status: { in: ["CHECKED_IN", "CHECKED_OUT"] },
+        guests: { some: { guestId: primaryGuest.id } },
+      },
+      orderBy: [{ checkInDate: "asc" }, { id: "asc" }],
+      select: { checkInDate: true },
+    }),
+    primaryGuest && prisma.reservation.findFirst({
+      where: {
+        status: { in: ["CONFIRMED", "CONVERTED"] },
+        attempts: { some: { status: { not: "CANCELLED" },
+          guests: { some: { guestId: primaryGuest.id, isPrimaryGuest: true } },
+        } },
+      },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      select: { createdAt: true },
+    }),
+    loadStaffNotes({ kind: "stay", id: checkInId, page: notesPage, legacyNote: checkIn.notes }),
+    checkIn.status === "CHECKED_IN" && prisma.cashierShift.findFirst({ where: { closedAt: null }, select: { id: true } }),
+    prisma.staffEvent.findMany({
+      where: { target: checkIn.id, action: "STAY_MOVED" },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      select: { id: true, reason: true, createdAt: true, actor: { select: staffAccountSelect } },
+    }),
+  ]);
+  const drawerOpen = !!openShift;
 
   const paidPayments = checkIn.payments.filter((payment) => {
     return payment.status === PaymentStatus.PAID;
   });
 
   const latestPaidPayment = paidPayments[0];
+  const methods = [...new Set(paidPayments.map(payment => payment.method))];
 
   const balance = outstanding(checkIn.finalAmount, paidPayments);
   const held = checkIn.deposits.filter(d => d.status === "HELD");
-  const staffNotes = await loadStaffNotes({ kind: "stay", id: checkInId, page: notesPage, legacyNote: checkIn.notes });
-  const drawerOpen = checkIn.status === "CHECKED_IN" && !!await prisma.cashierShift.findFirst({ where: { closedAt: null }, select: { id: true } });
+  const heldSecurityDeposits = checkIn.keycardDeposits.filter(deposit => !deposit.returnedAt);
+  const hasHeldDeposits = held.length > 0 || heldSecurityDeposits.length > 0;
+  const totalDepositHeld = [...held.map(deposit => deposit.amount), ...heldSecurityDeposits.map(refundableKeycardDeposit)]
+    .reduce((total, amount) => total.plus(amount), new Prisma.Decimal(0));
   const depositProps = {
     checkInId: checkIn.id, supervisor: supervisors.includes(actor.level),
     version: checkIn.deposits.length, drawerOpen, guests: checkIn.guests.map(g => ({ id: g.id, name: getFullName(g.guest) })),
   };
   const cancelled = checkIn.status === "CANCELLED";
+  const [signedForm, ...earlierForms] = checkIn.signedForms;
   const paymentStatus = cancelled ? "Cancelled" : balance.isZero() ? "Paid" : paidPayments.length ? "Balance due" : "Unpaid";
-  const day = today();
   const eligible = checkIn.guests.flatMap(g => {
     const benefit = guestBenefit(g, day);
     return benefit ? [{ id: g.id, name: getFullName(g.guest), benefit }] : [];
@@ -276,6 +339,11 @@ export default async function CheckInDetailsPage({
 
   const missingBeds = checkIn.room.type === "DORM" && ["PENDING_PAYMENT", "CHECKED_IN"].includes(checkIn.status)
     ? checkIn.guests.filter(g => g.bedNumber === null) : [];
+  const depositReminder = "Settle the held deposits before checkout.";
+  const checkoutBlock = hasHeldDeposits ? { reason: depositReminder, targetId: "checkout-deposit-reminder" }
+    : !balance.isZero() || !paidPayments.length ? { reason: "Settle the stay balance before checkout.", targetId: "stay-billing" }
+    : missingBeds.length ? { reason: "Confirm the guest bed assignments before checkout.", targetId: "checkout-confirm-beds" }
+    : null;
 
   const totalRoomCapacity =
     checkIn.room.capacityAdults + checkIn.room.capacityChildren;
@@ -283,9 +351,16 @@ export default async function CheckInDetailsPage({
   return (
     <PageContainer>
       <div className="space-y-6">
-        {missingBeds.length > 0 && <ConfirmBeds id={checkIn.id} beds={bedInventory(checkIn.room).vacant}
-          guests={missingBeds.map(g => ({ field: "bed-" + g.id, name: getFullName(g.guest) }))} />}
-        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
+        {missingBeds.length > 0 && (
+          <div id="checkout-confirm-beds" tabIndex={-1} className="scroll-mt-36 rounded-xl focus:outline-2 focus:outline-primary">
+            <ConfirmBeds id={checkIn.id} beds={bedInventory(checkIn.room).vacant}
+              guests={missingBeds.map(g => ({ field: "bed-" + g.id, name: getFullName(g.guest) }))} />
+          </div>
+        )}
+        <div className="grid gap-x-4 gap-y-2 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-start">
+          <div className="lg:col-span-2">
+            <BackLink href="/rooms">Back to rooms</BackLink>
+          </div>
           <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-3">
               <h1 className="text-3xl font-bold">Stay Details</h1>
@@ -327,14 +402,22 @@ export default async function CheckInDetailsPage({
               />
             )}
 
-            {!held.length && balance.isZero() && !!paidPayments.length && !missingBeds.length && checkIn.status === CheckInStatus.CHECKED_IN && (
+            {checkIn.status === CheckInStatus.CHECKED_IN && (
+              <Button asChild variant="outline">
+                <Link href={"/check-ins/" + checkIn.id + "/move"}>Move room or bed</Link>
+              </Button>
+            )}
+
+            {checkIn.status === CheckInStatus.CHECKED_IN && (checkoutBlock ? (
+              <BlockedCheckoutButton {...checkoutBlock} />
+            ) : (
               <StayActionForm
                 action={checkOutStayAction}
                 checkInId={checkIn.id}
                 buttonText="Check out"
                 confirmationMessage="Check out this stay and send the room or dorm beds to housekeeping?"
               />
-            )}
+            ))}
 
             {latestReceiptHref && (
               <Button asChild variant="outline">
@@ -342,17 +425,14 @@ export default async function CheckInDetailsPage({
               </Button>
             )}
 
-            {latestReceiptHref && (
-              <Button asChild variant="outline">
-                <Link href={`${latestReceiptHref}?print=1`}>Browser print</Link>
-              </Button>
-            )}
+            {latestReceiptHref && <PrintReceiptButton receiptHref={latestReceiptHref} />}
 
-            <Button asChild variant="outline">
-              <Link href="/rooms">Back to rooms</Link>
-            </Button>
           </div>
         </div>
+
+        {moved === "1" && (
+          <p role="status" className="rounded-lg border bg-card p-4 text-sm">Move recorded. The vacated room or beds were sent to housekeeping.</p>
+        )}
 
         {cancelError === "1" && (
           <div className="rounded-lg border border-destructive/50 bg-destructive/10 p-4 text-sm text-destructive">
@@ -378,24 +458,24 @@ export default async function CheckInDetailsPage({
 
               <DetailRow
                 label="Check-in date"
-                value={formatDateOnly(checkIn.checkInDate)}
+                value={dayLabel.format(checkIn.checkInDate)}
               />
 
               <DetailRow
                 label="Check-in recorded by"
                 value={<><StaffAccount account={checkIn.createdBy} />
-                  <span className="block text-xs font-normal text-muted-foreground">{formatDateTime(checkIn.createdAt)} Cebu</span>
+                  <span className="block text-xs font-normal text-muted-foreground">{formatDateTime(checkIn.createdAt, true)} Cebu</span>
                 </>}
               />
 
               <DetailRow
                 label="Expected checkout"
-                value={formatDateOnly(checkIn.checkOutDate)}
+                value={checkIn.checkOutDate ? dayLabel.format(checkIn.checkOutDate) : "—"}
               />
 
               <DetailRow
                 label="Actual checkout"
-                value={formatDateTime(checkIn.actualCheckOutAt)}
+                value={formatDateTime(checkIn.actualCheckOutAt, true)}
               />
 
               <DetailRow label="Guests" value={checkIn.totalGuests} />
@@ -449,7 +529,8 @@ export default async function CheckInDetailsPage({
             </dl>
           </section>
 
-          <section className="rounded-xl border bg-card p-5 shadow-sm">
+          <section id="stay-billing" tabIndex={-1}
+            className="scroll-mt-36 rounded-xl border bg-card p-5 shadow-sm focus:outline-2 focus:outline-primary">
             <h2 className="text-lg font-semibold">Billing</h2>
 
             <dl className="mt-4 space-y-3 text-sm">
@@ -457,79 +538,151 @@ export default async function CheckInDetailsPage({
               <DetailRow label="Paid" value={formatPeso(checkIn.finalAmount.minus(balance).toString())} />
               {!cancelled && <DetailRow label="Balance due" value={formatPeso(balance.toString())} />}
               <DetailRow label="Payment status" value={paymentStatus} />
+              <DetailRow label={methods.length > 1 ? "Payment methods" : "Payment method"}
+                value={methods.length ? methods.map(method => paymentLabels[method]).join(", ") : "—"} />
 
               <DetailRow label="Receipt number(s)" value={receiptNumbers} />
             </dl>
           </section>
         </div>
 
-        {!!held.length && <p className="rounded-lg border border-primary bg-accent p-3 text-sm text-primary">
-          Settle {held.length} locker {held.length === 1 ? "deposit" : "deposits"} before checkout.
-          {" "}<a className="underline" href="#deposits">Review deposits</a>
-        </p>}
+        {(checkIn.status === "CHECKED_IN" || checkIn.status === "CHECKED_OUT") && (
+          <section id="signed-check-in-form" className="scroll-mt-36 space-y-3 rounded-xl border bg-card p-5 shadow-sm">
+            <SignedCheckInFormUpload key={signedForm?.id ?? "missing"} checkInId={checkIn.id} formId={signedForm?.id ?? ""} />
+            {signedForm?.uploadedAt && <p className="text-sm text-muted-foreground">
+              Recorded by {getFullName(signedForm.createdBy)} · {formatDateTime(signedForm.uploadedAt)} Cebu
+            </p>}
+            {earlierForms.length > 0 && <details className="text-sm">
+              <summary className="cursor-pointer py-2 font-medium text-primary">Earlier uploads</summary>
+              <ul className="divide-y">{earlierForms.map(form => (
+                <li key={form.id} className="flex flex-wrap justify-between gap-2 py-2">
+                  <span>{getFullName(form.createdBy)} · {formatDateTime(form.uploadedAt)} Cebu</span>
+                  <a href={`/api/signed-check-in-forms/${form.id}?image=1`} target="_blank" rel="noreferrer"
+                    className="text-primary underline">View form</a>
+                </li>
+              ))}</ul>
+            </details>}
+          </section>
+        )}
         <NotesPanel {...staffNotes} />
+
+        {moves.length > 0 && <section className="rounded-xl border bg-card p-5 shadow-sm">
+          <h2 className="text-lg font-semibold">Room and bed moves</h2>
+          <ul className="mt-3 divide-y text-sm">
+            {moves.map(move => <li key={move.id} className="py-3">
+              <p className="whitespace-pre-line break-words">{move.reason}</p>
+              <p className="mt-1 text-muted-foreground">
+                {move.actor ? getFullName(move.actor) : "Staff account unavailable"} · {formatDateTime(move.createdAt)} Cebu
+              </p>
+            </li>)}
+          </ul>
+        </section>}
 
         {!cancelled && <section className="rounded-xl border bg-card p-5 shadow-sm">
           <h2 className="text-lg font-semibold">Guest folio</h2>
-          <Folio lines={checkIn.folioLines} />
+          <Folio lines={checkIn.folioLines} guests={depositProps.guests} />
           {checkIn.status === "CHECKED_IN" &&
             <PostCharge key={checkIn.folioLines.length} checkInId={checkIn.id} version={checkIn.folioLines.length}
               start={checkIn.checkOutDate ? iso(checkIn.checkOutDate) : null} day={iso(day)}
               rate={checkIn.room.baseRatePerNight.toFixed(2)} dorm={checkIn.room.type === "DORM"}
               count={checkIn.totalGuests} eligible={eligible}
               expired={eligible.length < checkIn.guests.filter(g => g.seniorDiscountEligible || g.pwdVerifiedAt).length} />}
+          {checkIn.status === "CHECKED_IN" && depositProps.guests.length > 0 &&
+            <ReportLostKeycard key={"lost-keycard-" + checkIn.folioLines.length} checkInId={checkIn.id}
+              version={checkIn.folioLines.length} guests={depositProps.guests} />}
         </section>}
 
-        {(checkIn.status === "CHECKED_IN" || !!checkIn.deposits.length) && (
+        {(checkIn.status === "CHECKED_IN" || checkIn.keycardDeposits.length > 0 || checkIn.deposits.length > 0) && (
           <section id="deposits" className="scroll-mt-36 space-y-4 rounded-xl border bg-card p-5 shadow-sm">
-            <div className="flex flex-wrap justify-between gap-2">
-              <h2 className="text-lg font-semibold">Locker lock deposits</h2>
-              <span className="text-primary">{formatPeso(String(held.length * 100))} cash held</span>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="text-lg font-semibold">Deposits</h2>
+              <p className="text-sm text-muted-foreground">
+                Total deposit held <strong className="ml-1 text-primary">{formatPeso(totalDepositHeld.toFixed(2))}</strong>
+              </p>
             </div>
-            <p className="text-sm text-muted-foreground">Refundable cash held separately from the guest bill.</p>
-            {checkIn.status === "CHECKED_IN" && !drawerOpen && <p className="text-sm">
-              <Link href="/cashier" className="font-medium text-primary underline">Open a cashier shift</Link> before taking or returning cash.
-            </p>}
-            {checkIn.status === "CHECKED_IN" && <DepositForm key={depositProps.version} {...depositProps} />}
-            {checkIn.deposits.map(d => (
-              <div key={d.id} className="space-y-2 border-t pt-3 text-sm">
-                <p className="font-semibold">
-                  Lock {d.lockNumber} · {depositProps.guests.find(g => g.id === d.guestEntryId)?.name} · {formatPeso(d.amount.toString())}
-                  {" · "}{d.status === "LOST" ? "Lost · retained for accounting review" : formatEnumLabel(d.status)}
-                </p>
-                <p>Received by {getFullName(d.takenBy)} · {formatDateTime(d.takenAt)}</p>
-                {d.closedBy && d.closedAt && <p>
-                  {d.status === "RETURNED" ? "Returned by" : "Loss recorded by"} {getFullName(d.closedBy)} · {formatDateTime(d.closedAt)} {d.reason}
+            {hasHeldDeposits && checkIn.status === CheckInStatus.CHECKED_IN && (
+              <p id="checkout-deposit-reminder" tabIndex={-1}
+                className="scroll-mt-36 rounded text-sm text-muted-foreground focus:outline-2 focus:outline-offset-4 focus:outline-primary">
+                {depositReminder}
+              </p>
+            )}
+            {(checkIn.status === "CHECKED_IN" || checkIn.keycardDeposits.length > 0) &&
+              <SecurityDeposits checkInId={checkIn.id} active={checkIn.status === "CHECKED_IN"} drawerOpen={drawerOpen}
+                dorm={checkIn.room.type === "DORM"} guests={depositProps.guests}
+                deposits={checkIn.keycardDeposits.map(deposit => ({
+                  id: deposit.id, guestEntryId: deposit.guestEntryId, amount: deposit.amount.toFixed(2),
+                  remaining: refundableKeycardDeposit(deposit).toFixed(2),
+                  taken: getFullName(deposit.takenBy) + " · " + formatDateTime(deposit.takenAt),
+                  returned: deposit.returnedAt && deposit.returnedBy && deposit.returnedAmount ? {
+                    by: getFullName(deposit.returnedBy) + " · " + formatDateTime(deposit.returnedAt),
+                    amount: deposit.returnedAmount.toFixed(2),
+                  } : null,
+                  fees: checkIn.folioLines.filter(line => canApplyKeycardDeposit(deposit, line)).map(line => ({
+                    id: line.id,
+                    label: (depositProps.guests.find(guest => guest.id === line.beneficiaryId)?.name ?? line.description) +
+                      " · " + formatDateTime(line.postedAt),
+                  })),
+                }))} />}
+
+            {(checkIn.status === "CHECKED_IN" || !!checkIn.deposits.length) && (
+              <section className="space-y-3 border-t pt-4">
+                <h3 className="font-semibold">Locker lock deposits</h3>
+                <p className="text-sm text-muted-foreground">Refundable cash held separately from the guest bill.</p>
+                {checkIn.status === "CHECKED_IN" && !drawerOpen && <p className="text-sm">
+                  <Link href="/cashier" className="font-medium text-primary underline">Open a cashier shift</Link> before taking or returning cash.
                 </p>}
-                {d.status === "HELD" && <DepositForm {...depositProps} depositId={d.id} />}
-              </div>
-            ))}
+                {checkIn.status === "CHECKED_IN" && <DepositForm key={depositProps.version} {...depositProps} />}
+                {checkIn.deposits.map(d => (
+                  <div key={d.id} className="space-y-2 border-t pt-3 text-sm">
+                    <p className="font-semibold">
+                      Lock {d.lockNumber} · {depositProps.guests.find(g => g.id === d.guestEntryId)?.name} · {formatPeso(d.amount.toString())}
+                      {" · "}{d.status === "LOST" ? "Lost · retained for accounting review" : formatEnumLabel(d.status)}
+                    </p>
+                    <p>Received by {getFullName(d.takenBy)} · {formatDateTime(d.takenAt)}</p>
+                    {d.closedBy && d.closedAt && <p>
+                      {d.status === "RETURNED" ? "Returned by" : "Loss recorded by"} {getFullName(d.closedBy)} · {formatDateTime(d.closedAt)} {d.reason}
+                    </p>}
+                    {d.status === "HELD" && <DepositForm {...depositProps} depositId={d.id} />}
+                  </div>
+                ))}
+              </section>
+            )}
           </section>
         )}
         <section className="rounded-xl border bg-card p-5 shadow-sm">
           <h2 className="text-lg font-semibold">Primary Guest</h2>
-
-          <dl className="mt-4 grid gap-3 text-sm md:grid-cols-2">
-            <DetailRow
-              label="Name"
-              value={guestName}
-            />
-
-            <DetailRow
-              label="Nationality"
-              value={formatOptional(primaryGuest?.nationality ?? null)}
-            />
-
-            <DetailRow
-              label="Phone"
-              value={formatOptional(primaryGuest?.phoneNumber ?? null)}
-            />
-
-            <DetailRow
-              label="Email"
-              value={formatOptional(primaryGuest?.email ?? null)}
-            />
-          </dl>
+          {primaryGuest ? (
+            <>
+              <div className="mt-3 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <Link href={"/guests/" + primaryGuest.id} className="text-base font-semibold text-primary hover:underline">
+                  {guestName}
+                </Link>
+                <span className="text-sm text-muted-foreground">
+                  <NationalityLabel value={primaryGuest.nationality} empty="Nationality not recorded" />
+                </span>
+                {hasBirthdayToday && <span className="rounded-full bg-primary/10 px-2 py-1 text-xs font-medium text-primary">
+                  Birthday today
+                </span>}
+              </div>
+              {guestNoteCount > 0 && (
+                <Link href={notesPath("guest", primaryGuest.id) + "#staff-notes"}
+                  className="mt-4 inline-flex items-center gap-2 rounded-md bg-accent px-3 py-2 text-sm font-medium text-primary hover:underline">
+                  <StickyNote className="size-4 shrink-0" aria-hidden />
+                  {guestNoteCount} guest {guestNoteCount === 1 ? "note" : "notes"}
+                  <ArrowRight className="size-4 shrink-0" aria-hidden />
+                </Link>
+              )}
+              <dl className="mt-4 grid gap-x-6 gap-y-4 border-t pt-4 text-sm sm:grid-cols-2 lg:grid-cols-3 [&_dd]:mt-1 [&_dd]:font-medium [&_dt]:text-muted-foreground">
+                <div><dt>Phone</dt><dd>{formatOptional(primaryGuest.phoneNumber)}</dd></div>
+                <div><dt>Email</dt><dd className="[overflow-wrap:anywhere]">{formatOptional(primaryGuest.email)}</dd></div>
+                <div><dt>Birthday</dt><dd>{birthday
+                  ? new Intl.DateTimeFormat("en-PH", { month: "long", day: "numeric", timeZone: "UTC" }).format(birthday)
+                  : "—"}</dd></div>
+                <div><dt>First reservation made</dt><dd>{formatDateOnly(firstReservation ? today(firstReservation.createdAt) : null)}</dd></div>
+                <div><dt>First check-in</dt><dd>{formatDateOnly(firstCheckIn?.checkInDate ?? null)}</dd></div>
+              </dl>
+            </>
+          ) : <p className="mt-3 text-sm text-muted-foreground">{guestName}</p>}
         </section>
 
         <section className="rounded-xl border bg-card p-5 shadow-sm">
@@ -706,16 +859,16 @@ export default async function CheckInDetailsPage({
                         <Link href={receiptHref}>{payment.status === "PAID" ? "View receipt" : "View original receipt"}</Link>
                       </Button>
 
-                      <Button asChild variant="outline" size="sm">
-                        <Link href={`${receiptHref}?print=1`}>
-                          Print receipt
-                        </Link>
-                      </Button>
+                      <PrintReceiptButton receiptHref={receiptHref} size="sm" />
+                      {payment.gcashProof && <Button asChild variant="outline" size="sm">
+                        <a href={`/api/gcash-proofs/${payment.gcashProof.id}?image=1`} target="_blank" rel="noreferrer">View GCash proof</a>
+                      </Button>}
                     </div>
-                    {payment.status === "PAID" && checkIn.status === "CHECKED_IN" && supervisors.includes(actor.level) && (
+                    {payment.status === "PAID" && checkIn.status === "CHECKED_IN" && supervisors.includes(actor.level) &&
+                      !payment.keycardDeposit?.returnedAt && (
                       <PaymentCorrectionForm checkInId={checkIn.id} paymentId={payment.id}
                         amount={payment.amount.toFixed(2)} cash={payment.method === "CASH"}
-                        canRefund={drawerOpen || isOtaPrepayment(payment.method)} />
+                        canRefund={drawerOpen || isOtaPrepayment(payment.method)} deposit={payment.method === "KEYCARD_DEPOSIT"} />
                     )}
                   </div>
                 );

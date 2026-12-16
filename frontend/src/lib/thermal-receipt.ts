@@ -3,6 +3,8 @@ import sharp from "sharp";
 import QRCode from "qrcode";
 import type { loadReceipt } from "./receipts";
 import { isOtaPrepayment, paymentLabels } from "./payment-methods";
+import { depositReference, depositTerms } from "./deposit-acknowledgment";
+import { summarizeReceipt } from "./receipt-summary";
 
 export type ThermalReceipt = NonNullable<Awaited<ReturnType<typeof loadReceipt>>>;
 
@@ -42,11 +44,7 @@ function wrap(value: string, columns = 46) {
 
 const pesos = (amount: { toFixed(digits: number): string }) => amounts.format(Number(amount.toFixed(2)));
 
-export function receiptRows(receipt: ThermalReceipt, sample = false): Row[] {
-  const prepaid = isOtaPrepayment(receipt.method);
-  const corrected = receipt.status !== "PAID";
-  const guest = receipt.checkIn.guests.find(entry => entry.isPrimaryGuest)?.guest ?? receipt.checkIn.guests[0]?.guest;
-  const { room, totalGuests } = receipt.checkIn;
+function receiptLayout() {
   const rows: Row[] = [];
   const line = (text: string, font: Font = "body", center = false) =>
     wrap(text).forEach(cell => rows.push({ kind: "text", cells: [cell], font, center }));
@@ -61,6 +59,19 @@ export function receiptRows(receipt: ThermalReceipt, sample = false): Row[] {
   line("3351 Basak-Marigondon Rd.", "body", true);
   line("Lapu-Lapu City, Cebu", "body", true);
   rule();
+  return { rows, line, pair, rule, space };
+}
+
+function receiptGuest(receipt: ThermalReceipt) {
+  return (receipt.checkIn.guests.find(entry => entry.isPrimaryGuest) ?? receipt.checkIn.guests[0])?.guest;
+}
+
+export function receiptRows(receipt: ThermalReceipt, sample = false): Row[] {
+  const prepaid = isOtaPrepayment(receipt.method);
+  const corrected = receipt.status !== "PAID";
+  const guest = receiptGuest(receipt);
+  const { room, totalGuests } = receipt.checkIn;
+  const { rows, line, pair, rule, space } = receiptLayout();
   line(prepaid ? "OTA PREPAYMENT ACKNOWLEDGMENT" : "PAYMENT RECEIPT", prepaid ? "bold" : "heading", true);
   line(sample ? "SAMPLE - NOT A TAX INVOICE" : "NOT A TAX INVOICE", "small", true);
   if (corrected) {
@@ -95,29 +106,15 @@ export function receiptRows(receipt: ThermalReceipt, sample = false): Row[] {
   }
 
   if (receipt.folioLines.length) {
-    const sum = (get: (charge: ThermalReceipt["folioLines"][number]) => ThermalReceipt["amount"]) =>
-      receipt.folioLines.reduce((sum, charge) => sum.plus(get(charge)), receipt.amount.minus(receipt.amount));
-    const taxable = receipt.folioLines.filter(line => line.taxMode === "INCLUSIVE" || line.taxMode === "EXCLUSIVE");
-    const sumTax = (get: (charge: ThermalReceipt["folioLines"][number]) => ThermalReceipt["amount"]) =>
-      taxable.reduce((total, charge) => total.plus(get(charge)), receipt.amount.minus(receipt.amount));
+    const summary = summarizeReceipt(receipt);
     rule();
-    pair("Gross charges", pesos(sum(charge => charge.gross)));
-    for (const [name, get] of [
-      ["Less direct rate", (charge: ThermalReceipt["folioLines"][number]) => charge.walkInDiscount],
-      ["Less VAT exemption", (charge: ThermalReceipt["folioLines"][number]) => charge.vatRemoved],
-      ["Less senior discount", (charge: ThermalReceipt["folioLines"][number]) => charge.seniorDiscount],
-      ["Less PWD discount", (charge: ThermalReceipt["folioLines"][number]) => charge.pwdDiscount],
-    ] as const) {
-      const discount = sum(get);
-      if (discount.gt(0)) pair(name, "-" + pesos(discount));
-    }
-    if (taxable.length) {
+    pair("Gross charges", pesos(summary.gross));
+    for (const { label, amount } of summary.adjustments) pair(label, "-" + pesos(amount));
+    if (summary.tax.length) {
       space();
-      pair("VATable sales", pesos(sumTax(charge => charge.amount.minus(charge.exempt).minus(charge.vat))));
-      pair("VAT-exempt sales", pesos(sumTax(charge => charge.exempt)));
-      pair("VAT (12%)", pesos(sumTax(charge => charge.vat)));
+      for (const { label, amount } of summary.tax) pair(label, pesos(amount));
     }
-    if (receipt.folioLines.some(charge => !["INCLUSIVE", "EXCLUSIVE", "NON_VAT"].includes(charge.taxMode)))
+    if (summary.hasHistoricalCharges)
       line("Historical charge - VAT split unavailable", "small");
   }
 
@@ -127,7 +124,7 @@ export function receiptRows(receipt: ThermalReceipt, sample = false): Row[] {
   line("Payment method: " + paymentLabels[receipt.method]);
   if (receipt.referenceNumber) line((prepaid ? "Booking reference: " : "Reference: ") + receipt.referenceNumber);
   if (receipt.cash) {
-    pair("Cash tendered", amounts.format(Number(receipt.cash.tendered)));
+    pair(receipt.depositAmount ? "Cash tendered for stay" : "Cash tendered", amounts.format(Number(receipt.cash.tendered)));
     pair("Change", amounts.format(Number(receipt.cash.change)), "bold");
   }
   rule();
@@ -140,6 +137,39 @@ export function receiptRows(receipt: ThermalReceipt, sample = false): Row[] {
   line("THIS DOCUMENT IS NOT VALID FOR", "small", true);
   line("CLAIM OF INPUT TAX.", "small", true);
   return rows;
+}
+
+function depositRows(receipt: ThermalReceipt, amount: NonNullable<ThermalReceipt["depositAmount"]>, sample: boolean) {
+  const guest = receiptGuest(receipt);
+  const { room } = receipt.checkIn;
+  const { rows, line, pair, rule, space } = receiptLayout();
+  line("REFUNDABLE DEPOSIT", "heading", true);
+  line("ACKNOWLEDGMENT", "heading", true);
+  if (sample) line("SAMPLE", "small", true);
+  rule();
+  line("Deposit ref.: " + depositReference(receipt.receiptNumber));
+  line("Stay receipt: " + receipt.receiptNumber);
+  line("Date: " + cebuTime.format(receipt.paidAt) + " Cebu");
+  line("Cashier: " + receipt.receivedBy.firstName + " " + receipt.receivedBy.lastName);
+  if (guest) line("Guest: " + guest.firstName + " " + guest.lastName);
+  line("Room: " + room.roomNumber + (room.name ? " - " + room.name : ""));
+  rule();
+  pair("CASH RECEIVED", "PHP " + pesos(amount), "heading");
+  rule();
+  line(depositTerms);
+  space();
+  line("THIS DOCUMENT IS NOT VALID FOR", "small", true);
+  line("CLAIM OF INPUT TAX.", "small", true);
+  return rows;
+}
+
+export function receiptDocuments(receipt: ThermalReceipt, sample = false) {
+  const documents = [{ label: "Payment receipt", rows: receiptRows(receipt, sample) }];
+  if (receipt.depositAmount) documents.push({
+    label: "Refundable deposit acknowledgment",
+    rows: depositRows(receipt, receipt.depositAmount, sample),
+  });
+  return documents;
 }
 
 const fonts: Record<Font, { family: string; file: string; size: number; line: number }> = {
@@ -213,8 +243,8 @@ export async function renderReceiptImage(rows: Row[]) {
     .composite(images).png().toBuffer();
 }
 
-export async function encodeThermalReceipt(receipt: ThermalReceipt, sample = false) {
-  const image = await renderReceiptImage(receiptRows(receipt, sample));
+async function encodeRasterDocument(rows: Row[]) {
+  const image = await renderReceiptImage(rows);
   const { data, info } = await sharp(image).greyscale().raw().toBuffer({ resolveWithObject: true });
   const rowBytes = width / 8;
   const commands: Buffer[] = [init];
@@ -233,10 +263,15 @@ export async function encodeThermalReceipt(receipt: ThermalReceipt, sample = fal
   return Buffer.concat([...commands, cut]);
 }
 
-export function encodeTextReceipt(receipt: ThermalReceipt, sample = false) {
+export async function encodeThermalReceipt(receipt: ThermalReceipt, sample = false) {
+  const jobs = await Promise.all(receiptDocuments(receipt, sample).map(({ rows }) => encodeRasterDocument(rows)));
+  return Buffer.concat(jobs);
+}
+
+function encodeTextDocument(rows: Row[]) {
   const columns = 48;
   const ascii = (value: string) => value.normalize("NFKD").replace(/\p{M}/gu, "").replace(/[^ -~]/gu, "?");
-  const lines = receiptRows(receipt, sample).flatMap(row => {
+  const lines = rows.flatMap(row => {
     if (row.kind === "rule") return ["-".repeat(columns)];
     if (row.kind === "space") return [""];
     if (row.kind !== "text") return [];
@@ -246,4 +281,8 @@ export function encodeTextReceipt(receipt: ThermalReceipt, sample = false) {
     return [cells[0].padEnd(20) + cells[1].padStart(13) + cells[2].padStart(15)];
   });
   return Buffer.concat([init, Buffer.from(lines.join("\n") + "\n", "ascii"), cut]);
+}
+
+export function encodeTextReceipt(receipt: ThermalReceipt, sample = false) {
+  return Buffer.concat(receiptDocuments(receipt, sample).map(({ rows }) => encodeTextDocument(rows)));
 }

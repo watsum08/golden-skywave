@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mockSession } from "./session.mjs";
-import { sampleThermalReceipt } from "../scripts/sample-thermal-receipt.ts";
+import { sampleReceiptWithDeposit, sampleThermalReceipt } from "../scripts/sample-thermal-receipt.ts";
 import { buildReceiptEmail } from "../lib/receipt-email.ts";
 
 process.env.NODE_ENV = "development";
@@ -31,12 +31,24 @@ test("receipt email reflects saved totals and escapes guest content", () => {
   assert.doesNotMatch(message.html, /guest@example\.test|<b>Guest<\/b>/);
 });
 
+test("receipt email lists the deposit separately from the stay total", () => {
+  const message = buildReceiptEmail(sampleReceiptWithDeposit);
+  assert.match(message.text, /Total paid  ₱1,350\.00/);
+  assert.match(message.text, /Refundable cash deposit received  ₱1,000\.00/);
+  assert.match(message.html, /Deposit reference DEP-SAMPLE-80MM-001/);
+  assert.doesNotMatch(message.text, /₱2,350\.00/);
+});
+
 test("retrying a receipt email uses the same provider key and records one accepted send", async t => {
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
   process.env.RESEND_API_KEY = "test-key";
   process.env.PMS_RECEIPT_FROM = "Golden Sky Wave <receipts@example.test>";
-  const payment = { ...sampleThermalReceipt };
+  const payment = { ...sampleThermalReceipt, receivedById: "desk" };
+  db.keycardDeposit = { aggregate: ({ where }) => {
+    assert.deepEqual(where, { checkInId: "stay", takenAt: payment.paidAt, takenById: "desk" });
+    return { _sum: { amount: sampleReceiptWithDeposit.depositAmount } };
+  } };
   db.staffEvent.findFirst = () => ({ reason: "Cash · PHP 1120.00 · SAMPLE-80MM-001 · Cash received PHP 1200.00 · Change PHP 80.00" });
   db.payment = {
     findUnique: () => payment,
@@ -47,6 +59,7 @@ test("retrying a receipt email uses the same provider key and records one accept
   globalThis.fetch = async (url, options) => {
     assert.equal(url, "https://api.resend.com/emails");
     const message = JSON.parse(options.body);
+    assert.match(message.text, /Refundable cash deposit received  ₱1,000\.00/);
     assert.deepEqual(message.to, ["guest@example.test"]);
     assert.match(message.attachments[0].content, /^iVBORw0KGgo/);
     assert.equal(message.reply_to, "info@goldenskywave.com");

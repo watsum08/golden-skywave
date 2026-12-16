@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import sharp from "sharp";
 import { mockSession } from "./session.mjs";
@@ -24,6 +26,8 @@ const { POST: createUpload } = await import("../app/api/id-upload-sessions/route
 const { GET: pollUpload, POST: sendPhotos } = await import("../app/api/id-upload-sessions/[token]/route.ts");
 const { POST: sendLegacyPhotos } = await import("../app/api/uploads/id-photo-pair/route.ts");
 const { GET: readUpload } = await import("../app/api/id-upload-sessions/[token]/image/[side]/route.ts");
+const { GET: readGcash, POST: uploadGcash } = await import("../app/api/gcash-proofs/[token]/route.ts");
+const { GET: readSignedForm, POST: uploadSignedForm } = await import("../app/api/signed-check-in-forms/[token]/route.ts");
 const { POST: pulse } = await import("../app/api/session/route.ts");
 const validSession = db.staffSession.findUnique;
 const form = fields => {
@@ -417,6 +421,199 @@ test("native phone upload accepts just the front photo and ignores an old client
     assert.equal(writes.length, 1);
   } finally {
     r2.send = original;
+    reset();
+  }
+});
+
+test("the phone opens a standalone upload page without changing the QR session", async () => {
+  reset();
+  jar.clear();
+  const token = "test-phone-qr";
+  const page = query => pollUpload(new Request("http://localhost/id-upload/" + token + (query ? "?" + query : "")),
+    { params: Promise.resolve({ token }) });
+  let session = { expiresAt: future, idFrontFileKey: null };
+  let reads = 0;
+  db.idUploadSession = { findUnique: ({ where, select }) => {
+    assert.deepEqual(where, { token });
+    assert.deepEqual(select, { expiresAt: true, idFrontFileKey: true });
+    reads++;
+    return session;
+  } };
+  try {
+    const open = await page("");
+    assert.equal(open.status, 200);
+    assert.match(open.headers.get("content-type"), /text\/html/);
+    assert.match(open.headers.get("cache-control"), /no-store/);
+    const html = await open.text();
+    assert.match(html, /action="\/api\/id-upload-sessions\/test-phone-qr"/);
+    assert.match(html, /enctype="multipart\/form-data"/);
+    assert.match(html, /name="front"[^>]*capture="environment"/);
+    assert.doesNotMatch(html, /name="back"|_next\/|WebSocket|__next/);
+    assert.equal(reads, 1);
+
+    assert.match(await (await page("error=invalid")).text(), /JPEG, PNG, WebP or HEIC/);
+    session = { ...session, idFrontFileKey: "private-photo-key" };
+    const result = await (await page("uploaded=1")).text();
+    assert.match(result, /ID photo was sent to reception/);
+    assert.doesNotMatch(result, /<form|private-photo-key/);
+    session = { ...session, expiresAt: new Date(0) };
+    assert.match(await (await page("")).text(), /QR link has expired/);
+    session = null;
+    assert.equal((await page("")).status, 404);
+  } finally {
+    reset();
+  }
+});
+
+test("GCash phone uploads are readable by the creating clerk and saved proofs remain staff-only", async () => {
+  reset();
+  const id = randomUUID();
+  const route = "http://localhost/api/gcash-proofs/";
+  const context = { params: Promise.resolve({ token: id }) };
+  let proof;
+  db.checkIn = { findUnique: ({ where }) => where.id === "test-stay" ? { id: where.id } : null };
+  db.gcashPaymentProof = {
+    deleteMany: () => ({ count: 0 }),
+    create: ({ data }) => ((proof = { ...data, id, paymentId: null, uploadedAt: null, image: null }), { id }),
+    findUnique: ({ where }) => where.id === id ? proof : null,
+    updateMany: ({ where, data }) => {
+      if (where.id !== id || proof.uploadedAt || proof.paymentId) return { count: 0 };
+      assert.equal(where.createdBy.active, true);
+      Object.assign(proof, data);
+      return { count: 1 };
+    },
+  };
+  const start = () => uploadGcash(new Request(route + "new", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-PMS-Upload": "1" },
+    body: JSON.stringify({ checkInId: "test-stay" }),
+  }), { params: Promise.resolve({ token: "new" }) });
+  const read = (path = "") => readGcash(new Request(route + id + path), context);
+  const phoneUrl = "http://localhost/gcash-proof/" + id;
+  const send = file => uploadGcash(new Request(phoneUrl, { method: "POST", body: form({ front: file }) }), context);
+  const login = jar.get("gsw-session");
+  try {
+    assert.equal((await start()).status, 201);
+    assert.deepEqual(await (await read()).json(), { uploaded: false });
+    const rejected = await uploadGcash(new Request(route + id, {
+      method: "POST", headers: { "X-PMS-Upload": "1" }, body: form({ front: new File(["synthetic"], "receipt.jpg") }),
+    }), context);
+    assert.equal(rejected.status, 405);
+    jar.clear();
+    assert.equal((await start()).status, 403);
+    assert.equal((await read("?image=1")).status, 403);
+    const phone = await readGcash(new Request(phoneUrl), context);
+    const html = await phone.text();
+    assert.match(html, /Upload GCash proof/);
+    assert.ok(html.includes('action="/gcash-proof/' + id + '"'));
+    assert.match((await send(new File(["invalid"], "receipt.jpg", { type: "image/jpeg" }))).headers.get("location"), /error=invalid/);
+    const png = await sharp({ create: { width: 90, height: 120, channels: 3, background: "white" } }).png().toBuffer();
+    const file = new File([png], "receipt.png", { type: "image/png" });
+    assert.equal((await send(file)).headers.get("location"), "/gcash-proof/" + id);
+    assert.equal((await sharp(proof.image).metadata()).format, "jpeg");
+    assert.match((await send(file)).headers.get("location"), /error=expired/);
+    assert.equal((await read("?image=1")).status, 403);
+    jar.set("gsw-session", login);
+    assert.deepEqual(await (await read()).json(), { uploaded: true });
+    const preview = await read("?image=1");
+    assert.equal(preview.headers.get("content-type"), "image/jpeg");
+    assert.match(preview.headers.get("cache-control"), /no-store/);
+    user.id = "other-desk";
+    assert.equal((await read("?image=1")).status, 404);
+    proof.paymentId = "test-payment";
+    proof.expiresAt = new Date(0);
+    assert.equal((await read("?image=1")).status, 200);
+    assert.equal(events.at(-1).action, "GCASH_PROOF_VIEWED");
+  } finally {
+    user.id = "staff";
+    reset();
+  }
+});
+
+test("the GCash payment panel offers a QR code and keeps the received photo preview", async () => {
+  const { GcashProofUpload } = await import("../components/check-ins/gcash-proof-upload.tsx");
+  const render = proofId => renderToStaticMarkup(createElement(GcashProofUpload, {
+    checkInId: "stay", proofId, onProof: () => {}, disabled: false,
+  }));
+  const initial = render("");
+  assert.match(initial, /Generate QR code/);
+  assert.doesNotMatch(initial, /type="file"|Open phone upload link/);
+  const received = render(randomUUID());
+  assert.match(received, /Receipt photo received/);
+  assert.match(received, /View full-size photo/);
+  assert.doesNotMatch(received, /type="file"|Open phone upload link/);
+});
+
+test("signed check-in forms accept a QR photo after payment and preserve earlier uploads for staff review", async () => {
+  reset();
+  const stay = { id: "signed-form-stay", status: "PENDING_PAYMENT" };
+  const rows = new Map();
+  const login = jar.get("gsw-session");
+  db.$queryRaw = () => [{ id: stay.id }];
+  db.checkIn = { findUnique: ({ where }) =>
+    where.id === stay.id && where.status.in.includes(stay.status) ? stay : null };
+  db.signedCheckInForm = {
+    deleteMany: ({ where }) => {
+      for (const [id, row] of rows) {
+        if (row.checkInId === where.checkInId && row.uploadedAt === null) rows.delete(id);
+      }
+    },
+    create: ({ data }) => {
+      const id = randomUUID();
+      rows.set(id, { ...data, id, image: null, uploadedAt: null });
+      return { id };
+    },
+    findUnique: ({ where }) => rows.get(where.id) ?? null,
+    updateMany: ({ where, data }) => {
+      const row = rows.get(where.id);
+      if (!row || row.uploadedAt || row.expiresAt <= where.expiresAt.gt ||
+        !where.checkIn.status.in.includes(stay.status)) return { count: 0 };
+      assert.ok(where.createdBy.level.in.includes("RECEPTIONIST"));
+      Object.assign(row, data);
+      return { count: 1 };
+    },
+  };
+  const context = token => ({ params: Promise.resolve({ token }) });
+  const api = "http://localhost/api/signed-check-in-forms/";
+  const phone = token => "http://localhost/signed-check-in-form/" + token;
+  const start = () => uploadSignedForm(new Request(api + "new", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-PMS-Upload": "1" },
+    body: JSON.stringify({ checkInId: stay.id }),
+  }), context("new"));
+  const view = token => readSignedForm(new Request(api + token + "?image=1"), context(token));
+  const send = (token, file) => uploadSignedForm(new Request(phone(token), {
+    method: "POST", body: form({ front: file }),
+  }), context(token));
+  try {
+    assert.equal((await start()).status, 409);
+    stay.status = "CHECKED_IN";
+    const rotated = await (await start()).json();
+    const current = await (await start()).json();
+    assert.equal(rows.has(rotated.id), false);
+    const html = await (await readSignedForm(new Request(phone(current.id)), context(current.id))).text();
+    assert.match(html, /Photograph the whole signed page/);
+    assert.doesNotMatch(html, /_next\/|WebSocket/);
+    jar.clear();
+    assert.equal((await start()).status, 403);
+    const png = await sharp({ create: { width: 200, height: 280, channels: 3, background: "white" } }).png().toBuffer();
+    const file = new File([png], "synthetic-form.png", { type: "image/png" });
+    assert.equal((await send(current.id, file)).headers.get("location"), "/signed-check-in-form/" + current.id);
+    assert.match(await (await readSignedForm(new Request(phone(current.id)), context(current.id))).text(), /saved to the stay/);
+    assert.equal((await view(current.id)).status, 403);
+    assert.equal((await sharp(rows.get(current.id).image).metadata()).format, "jpeg");
+    assert.equal(events.at(-1).action, "CHECK_IN_FORM_UPLOADED");
+    jar.set("gsw-session", login);
+    stay.status = "CHECKED_OUT";
+    const afterCheckout = await start();
+    assert.equal(afterCheckout.status, 201);
+    assert.ok(rows.has(current.id));
+    rows.get(current.id).expiresAt = new Date(0);
+    const opened = await view(current.id);
+    assert.equal(opened.status, 200);
+    assert.equal(opened.headers.get("cache-control"), "private, no-store");
+    assert.equal(events.at(-1).action, "CHECK_IN_FORM_VIEWED");
+    user.level = "HOUSEKEEPING";
+    assert.equal((await view(current.id)).status, 403);
+  } finally {
     reset();
   }
 });

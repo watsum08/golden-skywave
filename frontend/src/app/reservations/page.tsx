@@ -1,4 +1,5 @@
 import Link from "@/components/layout/link";
+import { Eye } from "lucide-react";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { guestRooms } from "@/lib/rooms";
@@ -12,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { requireBookingPage } from "@/lib/reservations/access";
 import { supervisors } from "@/lib/staff-roles";
-import { dateOnly, iso, pesos, today } from "@/lib/reservations/calendar";
+import { dateOnly, dayLabel, iso, pesos, today } from "@/lib/reservations/calendar";
 import { allocation, summarize } from "./summary";
 
 const views = { today: "Arrivals today", upcoming: "Upcoming", attention: "Needs attention", all: "All" };
@@ -121,7 +122,14 @@ export default async function Reservations({ searchParams }: {
                   <td className="p-4"><Link className="font-medium hover:underline" href={"/reservations/" + b.id}>
                     {b.leadFirstName} {b.leadLastName}<span className="block text-xs text-primary">{b.confirmationCode}</span>
                   </Link></td>
-                  <td className="p-4">{iso(b.arrival)}<span className="block text-muted-foreground">{iso(b.departure)}</span></td>
+                  <td className="space-y-1 p-4">
+                    <time dateTime={iso(b.arrival)} className="block font-medium">
+                      <span className="sr-only">Arrival </span>{dayLabel.format(b.arrival)}
+                    </time>
+                    <time dateTime={iso(b.departure)} className="block text-muted-foreground">
+                      <span className="sr-only">Departure </span>{dayLabel.format(b.departure)}
+                    </time>
+                  </td>
                   <td className="p-4">{b.room.roomNumber} · {b.room.name || b.room.type}</td>
                   <td className="p-4">{b.guestCount}</td>
                   <td className="p-4">
@@ -133,8 +141,11 @@ export default async function Reservations({ searchParams }: {
                     {overdue && <p className="text-primary">Overdue arrival</p>}
                     {notReady && <p className="text-primary">Room not ready</p>}
                   </td>
-                  <td className="p-4"><Link className="text-primary underline-offset-4 hover:underline"
-                    href={next?.href ?? "/reservations/" + b.id}>{next?.label ?? "View details"}</Link></td>
+                  <td className="p-4"><Link className="inline-flex items-center gap-1.5 text-primary underline-offset-4 hover:underline"
+                    href={next?.href ?? "/reservations/" + b.id}>
+                    {next?.label === "View stay" && <Eye className="size-4 shrink-0" aria-hidden />}
+                    {next?.label ?? "View details"}
+                  </Link></td>
                 </tr>
               ))}</tbody>
             </table>

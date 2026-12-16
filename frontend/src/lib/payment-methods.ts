@@ -6,6 +6,7 @@ export const paymentLabels = {
   GCASH: "GCash",
   BOOKING_COM_PREPAID: "Booking.com prepaid",
   AGODA_PREPAID: "Agoda prepaid",
+  KEYCARD_DEPOSIT: "Security deposit applied",
 } satisfies Record<PaymentMethod, string>;
 
 export function isOtaPrepayment(method: string) {

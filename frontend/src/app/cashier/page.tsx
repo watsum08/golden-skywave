@@ -18,7 +18,7 @@ const php = (amount: { toFixed: (n: number) => string }) => pesos(amount.toFixed
 const box = "rounded-xl border bg-card p-5";
 const labels: Record<CashierMovementKind, string> = {
   PAYMENT: "Payment", REFUND: "Refund", VOID: "Void",
-  DEPOSIT_TAKEN: "Locker deposit taken", DEPOSIT_RETURNED: "Locker deposit returned",
+  DEPOSIT_TAKEN: "Cash deposit taken", DEPOSIT_RETURNED: "Cash deposit returned",
   DEPOSIT_FORFEITED: "Locker deposit forfeited",
 };
 
@@ -162,7 +162,7 @@ export default async function CashierPage({ searchParams }: {
         </section>
       </> : <section className={box + " space-y-3"}>
         <h2 className="text-lg font-semibold">Open the front-desk shift</h2>
-        <p className="text-sm text-muted-foreground">Count the starting cash in the drawer before taking your first payment or locker deposit.</p>
+        <p className="text-sm text-muted-foreground">Count the starting cash in the drawer before taking your first payment or cash deposit.</p>
         <OpenShiftForm />
       </section>}
 

@@ -26,7 +26,11 @@ const rateResponse = z.object({
 
 export type AiosellProperty = z.infer<typeof propertyResponse>;
 type Credentials = { partnerId: string; hotelCode: string; username: string; password: string };
-export class AiosellError extends Error {}
+export class AiosellError extends Error {
+  constructor(message: string, readonly authorizationStatus?: number) {
+    super(message);
+  }
+}
 
 export function aiosellCredentials() {
   const partnerId = process.env.AIOSELL_PARTNER_ID?.trim();
@@ -52,7 +56,7 @@ async function requestAiosell<T>(credentials: Credentials, resource: string, sch
   const message = z.object({ message: z.string() }).safeParse(body);
   if (response.status === 401 || response.status === 403 ||
       (response.status === 400 && message.success && /^Authentication Required!?$/i.test(message.data.message.trim())))
-    throw new AiosellError("Aiosell did not authorize the PMS request. Check the partner credentials and hotel access.");
+    throw new AiosellError("Aiosell did not authorize the PMS request. Check the partner credentials and hotel access.", response.status);
   if (!response.ok) throw new AiosellError(`Aiosell could not return this data (HTTP ${response.status}).`);
   if (typeof body === "object" && body && "success" in body && body.success === false)
     throw new AiosellError("Aiosell rejected the request. Check the hotel code and partner access.");

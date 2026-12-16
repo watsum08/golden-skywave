@@ -1,22 +1,18 @@
 import { isOtaPrepayment, paymentLabels } from "./payment-methods";
 import { pesos } from "./reservations/calendar";
+import { depositReference, depositTerms } from "./deposit-acknowledgment";
 import type { ThermalReceipt } from "./thermal-receipt";
+import {
+  escapeEmailHtml as html, hotelAddress as address, hotelEmail as receiptContactEmail,
+  hotelLogoCid as receiptLogoCid, hotelWebsite as site,
+} from "./hotel-contact";
 
-const site = "https://goldenskywave.com/";
-export const receiptContactEmail = "info@goldenskywave.com";
-export const receiptLogoCid = "golden-sky-wave-email-logo";
-const address = ["3351 Basak-Marigondon Road, Marigondon Crossing", "Lapu-Lapu City, Cebu 6015, Philippines"];
 const night = new Intl.DateTimeFormat("en-PH", {
   timeZone: "UTC", month: "short", day: "numeric", year: "numeric",
 });
 const paid = new Intl.DateTimeFormat("en-PH", {
   timeZone: "Asia/Manila", dateStyle: "medium", timeStyle: "short",
 });
-
-function html(value: string) {
-  return value.replace(/[&<>"']/g, char =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
-}
 
 export function primaryReceiptGuest(receipt: ThermalReceipt) {
   return (receipt.checkIn.guests.find(entry => entry.isPrimaryGuest) ?? receipt.checkIn.guests[0])?.guest;
@@ -30,6 +26,8 @@ export function buildReceiptEmail(receipt: ThermalReceipt) {
   const intro = "Thank you for staying with us in Cebu. Here’s your payment summary. Your itemized receipt is attached.";
   const totalLabel = isPrepaid ? "Total prepaid" : "Total paid";
   const total = pesos(receipt.amount.toFixed(2));
+  const deposit = receipt.depositAmount ? pesos(receipt.depositAmount.toFixed(2)) : null;
+  const depositRef = depositReference(receipt.receiptNumber);
   const paidOn = paid.format(receipt.paidAt) + " Cebu";
   const room = "Room " + receipt.checkIn.room.roomNumber + " · " + (receipt.checkIn.room.name || "Accommodation");
   const detailRows = [
@@ -48,7 +46,9 @@ export function buildReceiptEmail(receipt: ThermalReceipt) {
     "GOLDEN SKY WAVE", title, "", greeting, intro, "",
     ...detailRows.map(([label, value]) => label + "  " + value), "",
     ...itemRows.map(entry => entry.name + (entry.dates ? " · " + entry.dates : "") + "  " + entry.amount),
-    "", totalLabel + "  " + total, "", "Golden Sky Wave Condotel", ...address, receiptContactEmail, site,
+    "", totalLabel + "  " + total,
+    ...(deposit ? ["", "Refundable cash deposit received  " + deposit, "Deposit reference  " + depositRef, depositTerms] : []),
+    "", "Golden Sky Wave Condotel", ...address, receiptContactEmail, site,
   ].join("\n");
 
   return { subject, text, html: `<!doctype html>
@@ -100,6 +100,10 @@ export function buildReceiptEmail(receipt: ThermalReceipt) {
     <td align="right" style="padding:15px 0 0;border-top:1px solid #555040;color:#dcbf83;font-size:24px;font-weight:bold;white-space:nowrap;">${html(total)}</td>
   </tr>
   </table>
+  ${deposit ? `<p style="margin:18px 0 0;padding:14px 16px;border:1px solid #444338;border-radius:10px;color:#c7c3b9;font-size:14px;line-height:1.55;">
+    <strong style="color:#f3efe6;">Refundable cash deposit received · ${html(deposit)}</strong><br>
+    Deposit reference ${html(depositRef)}<br>${html(depositTerms)}
+  </p>` : ""}
 </td></tr>
 <tr><td style="padding:22px 28px 25px;border-top:1px solid #3c3d36;">
   <p style="margin:0 0 15px;color:#c7c3b9;font-size:14px;line-height:1.6;">We hope to welcome you back to Golden Sky Wave.</p>

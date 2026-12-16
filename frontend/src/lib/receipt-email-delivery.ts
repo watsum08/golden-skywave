@@ -1,16 +1,16 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { receiptContactEmail, receiptLogoCid } from "./receipt-email";
+import { hotelEmail, hotelLogoCid, hotelLogoPath } from "./hotel-contact";
 
-export function readReceiptLogo() {
-  return readFile(path.join(process.cwd(), "public", "img", "goldenskywave-email-logo.png"));
+function readHotelLogo() {
+  return readFile(path.join(process.cwd(), "public", hotelLogoPath));
 }
 
 type Message = {
   subject: string;
   html: string;
   text: string;
-  attachment: { filename: string; content: string };
+  attachment?: { filename: string; content: string };
 };
 
 export function receiptEmailConfig(env = process.env) {
@@ -19,7 +19,7 @@ export function receiptEmailConfig(env = process.env) {
   return key && from ? { key, from } : null;
 }
 
-export async function deliverReceiptEmail(
+export async function deliverHotelEmail(
   config: NonNullable<ReturnType<typeof receiptEmailConfig>>,
   to: string,
   idempotencyKey: string,
@@ -27,7 +27,7 @@ export async function deliverReceiptEmail(
   request = fetch,
 ) {
   try {
-    const logo = await readReceiptLogo();
+    const logo = await readHotelLogo();
     const response = await request("https://api.resend.com/emails", {
       method: "POST",
       cache: "no-store",
@@ -39,11 +39,11 @@ export async function deliverReceiptEmail(
       },
       body: JSON.stringify({
         from: config.from, to: [to], subject: message.subject,
-        reply_to: receiptContactEmail,
+        reply_to: hotelEmail,
         html: message.html, text: message.text,
         attachments: [
-          message.attachment,
-          { filename: "golden-sky-wave.png", content: logo.toString("base64"), content_id: receiptLogoCid },
+          ...(message.attachment ? [message.attachment] : []),
+          { filename: "golden-sky-wave.png", content: logo.toString("base64"), content_id: hotelLogoCid },
         ],
       }),
     });

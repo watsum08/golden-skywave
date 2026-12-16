@@ -6,9 +6,9 @@ import {
   PaymentStatus,
   Prisma,
 } from "@prisma/client";
-import { randomUUID } from "node:crypto";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import { z } from "zod";
 
 import { logEvent } from "@/lib/staff";
 import { bookingActor } from "@/lib/reservations/access";
@@ -16,8 +16,11 @@ import { chargeIds, outstanding } from "@/lib/folio";
 import { prisma } from "@/lib/prisma";
 import { canRecordOtaPrepayment, isOtaPrepayment, paymentLabels } from "@/lib/payment-methods";
 import { addCashierMovement, lockCashierShift } from "@/lib/cashier-shifts";
-import { BookingError } from "@/lib/reservations/calendar";
-import { cashChange } from "@/lib/tender";
+import { BookingError, iso, today } from "@/lib/reservations/calendar";
+import { cashChange, cashCollection } from "@/lib/tender";
+import { createReceiptNumber } from "@/lib/receipt-number";
+import { securityDepositAmount } from "@/lib/keycard-deposit";
+import { recordSecurityDeposit } from "@/lib/security-deposit-ledger";
 
 export type PaymentActionState = {
   error: string | null;
@@ -68,27 +71,13 @@ function parsePaymentMethod(
     PaymentMethod,
   ) as string[];
 
-  if (!methods.includes(value)) {
+  if (!methods.includes(value) || value === PaymentMethod.KEYCARD_DEPOSIT) {
     throw new PaymentActionError(
       "Select a valid payment method.",
     );
   }
 
   return value as PaymentMethod;
-}
-
-function createReceiptNumber(): string {
-  const date = new Date()
-    .toISOString()
-    .slice(0, 10)
-    .replaceAll("-", "");
-
-  const suffix = randomUUID()
-    .replaceAll("-", "")
-    .slice(0, 10)
-    .toUpperCase();
-
-  return `GSW-${date}-${suffix}`;
 }
 
 export async function recordPaymentAction(
@@ -162,6 +151,10 @@ export async function recordPaymentAction(
                 id: true,
                 status: true,
                 reservationId: true,
+                totalGuests: true,
+                checkOutDate: true,
+                room: { select: { type: true } },
+                guests: { select: { id: true, primaryIdExpiresOn: true } },
                 finalAmount: true,
                 payments: { where: { status: "PAID" }, select: { amount: true } },
                 folioLines: { where: { paymentId: null }, select: { id: true, amount: true, kind: true } },
@@ -201,6 +194,18 @@ export async function recordPaymentAction(
           if (balance.lte(0) || !outstanding(balance, checkIn.folioLines).isZero())
             throw new PaymentActionError("The balance has changed. Reload and review the folio before collecting payment.");
 
+          const proofId = method === PaymentMethod.GCASH
+            ? z.uuid().safeParse(formData.get("gcashProofId"))
+            : null;
+          if (proofId && !proofId.success) throw new PaymentActionError("Upload the GCash transaction receipt before recording payment.");
+          const unattachedProof = proofId?.success ? {
+            id: proofId.data, checkInId, createdById: receivedById,
+            paymentId: null, uploadedAt: { not: null }, expiresAt: { gt: new Date() },
+          } : null;
+          if (unattachedProof && !await transaction.gcashPaymentProof.findFirst({
+            where: unattachedProof, select: { id: true },
+          })) throw new PaymentActionError("This GCash proof is unavailable. Upload the transaction receipt again.");
+
           if (prepaid && !canRecordOtaPrepayment(
             checkIn.status, !!checkIn.reservationId, checkIn.payments.length, correctionCount, checkIn.folioLines,
           )) throw new PaymentActionError("OTA prepayment can only settle the original balance of a pending reservation check-in or replace a corrected room payment.");
@@ -212,13 +217,37 @@ export async function recordPaymentAction(
               throw new PaymentActionError("The verified guest prepayment must match the full balance. Review the booking before proceeding.");
           }
 
-          const cash = method === PaymentMethod.CASH
-            ? cashChange(getOptionalString(formData, "cashTendered") ?? "", balance.toFixed(2))
-            : null;
-          if (method === PaymentMethod.CASH && !cash)
-            throw new PaymentActionError("Enter the cash received. It must cover the balance and have at most two decimal places.");
+          const isCash = method === PaymentMethod.CASH;
+          const pending = checkIn.status === CheckInStatus.PENDING_PAYMENT;
+          const dorm = pending && checkIn.room.type === "DORM";
+          const deposit = pending ? securityDepositAmount(dorm, checkIn.totalGuests) : undefined;
+          if (pending) {
+            const businessDay = today();
+            const invalid = checkIn.guests.find(guest => guest.primaryIdExpiresOn &&
+              (guest.primaryIdExpiresOn < businessDay || (checkIn.checkOutDate && guest.primaryIdExpiresOn < checkIn.checkOutDate)));
+            if (invalid?.primaryIdExpiresOn)
+              throw new PaymentActionError("A guest's primary ID is valid through " + iso(invalid.primaryIdExpiresOn) +
+                ". Review the stay dates and ID before completing check-in.");
+            if (checkIn.guests.length !== checkIn.totalGuests)
+              throw new PaymentActionError("Review the linked guests before collecting the security deposit.");
+            if (formData.get("securityDepositAmount") !== deposit ||
+                (!isCash && formData.get("securityDepositConfirmed") !== "on"))
+              throw new PaymentActionError("Confirm receipt of the PHP " + deposit + " cash security deposit before completing check-in.");
+          }
 
-          const shiftId = await lockCashierShift(transaction, !prepaid);
+          const cash = isCash
+            ? cashCollection(getOptionalString(formData, "cashTendered") ?? "", balance.toFixed(2), deposit)
+            : null;
+          if (isCash && !cash)
+            throw new PaymentActionError(deposit
+              ? "Enter the total cash received. It must cover the stay and refundable deposit, with at most two decimal places."
+              : "Enter the cash received. It must cover the balance and have at most two decimal places.");
+          if (isCash && formData.get("cashReceivedConfirmed") !== "on")
+            throw new PaymentActionError("Tick the box to confirm how much cash you received.");
+          if ((isCash || deposit) && formData.get("expectedCashierId") !== receivedById)
+            throw new PaymentActionError("Reload the payment page and confirm the cash received under your staff account.");
+
+          const shiftId = await lockCashierShift(transaction, pending || !prepaid);
           const receiptNumber = createReceiptNumber();
 
           const payment =
@@ -239,9 +268,25 @@ export async function recordPaymentAction(
               },
             });
 
+          if (unattachedProof) {
+            const attached = await transaction.gcashPaymentProof.updateMany({
+              where: { ...unattachedProof, expiresAt: { gt: new Date() } },
+              data: { paymentId: payment.id },
+            });
+            if (attached.count !== 1) throw new PaymentActionError("This GCash proof expired or was already used. Upload it again.");
+            await logEvent(transaction, receivedById, "GCASH_PROOF_ATTACHED", checkInId, receiptNumber);
+          }
+
           await addCashierMovement(transaction, shiftId, {
             kind: "PAYMENT", method, amount: balance, actorId: receivedById, sourceId: payment.id,
           });
+
+          if (pending) {
+            const guests = dorm ? checkIn.guests.map(guest => guest.id) : [null];
+            for (const guestEntryId of guests) {
+              await recordSecurityDeposit(transaction, { checkInId, guestEntryId, actorId: receivedById, shiftId });
+            }
+          }
 
           await transaction.checkIn.update({
             where: {
@@ -254,11 +299,19 @@ export async function recordPaymentAction(
             },
           });
 
+          // The receipt uses the cash portion for the stay. The confirmation records the full handover.
           const details = [
             paymentLabels[method], "PHP " + balance.toFixed(2), receiptNumber,
-            ...(cash ? ["Cash received PHP " + cash.tendered, "Change PHP " + cash.change] : []),
+            ...(cash ? ["Cash received PHP " + cash.payment.tendered, "Change PHP " + cash.payment.change] : []),
           ];
           await logEvent(transaction, receivedById, "PAYMENT_RECORDED", checkInId, details.join(" · "));
+          if (cash || deposit) {
+            await logEvent(transaction, receivedById, "CASH_COLLECTION_CONFIRMED", checkInId, [
+              receiptNumber, "Cash received PHP " + (cash?.tendered ?? deposit),
+              ...(deposit ? ["Refundable deposit PHP " + deposit] : []),
+              "Change PHP " + (cash?.payment.change ?? "0.00"),
+            ].join(" · "));
+          }
           return payment.id;
         },
         {
@@ -302,6 +355,7 @@ export async function recordPaymentAction(
 
   revalidatePath("/");
   revalidatePath("/cashier");
+  revalidatePath("/activity");
   revalidatePath("/reservations", "layout");
   revalidatePath(`/check-ins/${checkInId}`);
   revalidatePath("/guests", "layout");

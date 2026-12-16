@@ -10,14 +10,8 @@ export function AutoPrintReceipt({ shouldPrint }: { shouldPrint: boolean }) {
 
     let cancelled = false;
     const print = async () => {
-      const image = document.querySelector<HTMLImageElement>("[data-receipt-image]");
-      if (image) {
-        try {
-          await image.decode();
-        } catch {
-          return;
-        }
-      }
+      const images = document.querySelectorAll<HTMLImageElement>("[data-printable-receipt] img");
+      await Promise.allSettled([document.fonts.ready, ...Array.from(images, image => image.decode())]);
       if (!cancelled) window.print();
     };
     const timeoutId = window.setTimeout(() => void print(), 300);

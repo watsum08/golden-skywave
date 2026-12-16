@@ -1,9 +1,7 @@
 import { prisma } from "@/lib/prisma";
-import { r2, R2_BUCKET_NAME } from "@/lib/r2";
-import { PutObjectCommand } from "@aws-sdk/client-s3";
+import { maxIdPhotoBytes, storeIdPhoto } from "@/lib/id-photo-storage";
 import { NextResponse } from "next/server";
 
-const MAX_FILE_SIZE = 20 * 1024 * 1024;
 const ALLOWED_TYPES = new Map([
   ["image/jpeg", "jpg"],
   ["image/png", "png"],
@@ -50,7 +48,7 @@ export async function uploadIdFront(request: Request, sessionToken?: string): Pr
     if (!(front instanceof File) || !front.size) return redirectToSession(token, "error=missing");
     const frontType = front.type.toLowerCase();
     if (!ALLOWED_TYPES.has(frontType)) return redirectToSession(token, "error=invalid");
-    if (front.size > MAX_FILE_SIZE) {
+    if (front.size > maxIdPhotoBytes) {
       return redirectToSession(token, "error=too_large");
     }
 
@@ -64,17 +62,9 @@ export async function uploadIdFront(request: Request, sessionToken?: string): Pr
       return redirectToSession(token, "error=expired");
     }
 
-    // Use the existing R2 bucket and the same key convention as the current upload API.
     const frontKey = `guest-ids/sessions/${token}/front-${crypto.randomUUID()}.${ALLOWED_TYPES.get(frontType)}`;
     stage = "store front";
-    await r2.send(
-      new PutObjectCommand({
-        Bucket: R2_BUCKET_NAME,
-        Key: frontKey,
-        Body: Buffer.from(await front.arrayBuffer()),
-        ContentType: frontType,
-      }),
-    );
+    await storeIdPhoto(frontKey, Buffer.from(await front.arrayBuffer()), frontType);
 
     // The receptionist's existing GET polling route reads these exact columns.
     stage = "save session";
